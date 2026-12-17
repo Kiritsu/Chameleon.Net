@@ -1,7 +1,7 @@
 name: Profiles
 
-# Installs the latest browsers, captures each one with the Chameleon.Net Inspector, and opens a pull request for every new
-# version, adding it as a built-in profile for a human to review and merge. See eng/profile-capture.
+# Installs the latest browsers, captures each one with the Chameleon.Net Inspector, and adds every new version as a built-in
+# profile to one rolling pull request (profiles/pending) for a human to review and merge. See eng/profile-capture.
 on:
   schedule:
     - cron: "0 5 * * 1" # Mondays, 05:00 UTC

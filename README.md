@@ -246,11 +246,12 @@ The `Profiles` workflow (`.github/workflows/profiles.yml`) runs every Monday:
    on macOS.
 2. It opens each one at the inspector's `/capture` page (`eng/profile-capture/Capture.ps1`). Browsers run with a visible
    window, under a virtual display on Linux, because headless browsers identify themselves.
-3. For every version that isn't built in yet, it opens a pull request (`eng/profile-capture/Propose.ps1`). The pull
-   request adds the profile and points its "latest" alias at it, and the offline tests put it through the inspector
-   end to end.
-4. The pull request description lists the fingerprints, the inspector's findings, what the capture couldn't observe,
-   and the changes from the previous version. Nothing is merged without a review.
+3. Every version that isn't built in yet goes into one rolling pull request, on the `profiles/pending` branch
+   (`eng/profile-capture/Propose.ps1`). Each profile is one commit that adds it and points its "latest" alias at it,
+   after the offline tests have put it through the inspector end to end; a profile that fails them is left out and
+   fails the run. While the pull request is open, later runs add to it, so profile pull requests never conflict.
+4. The pull request description has a section per profile: the fingerprints, the inspector's findings, what the
+   capture couldn't observe, and the changes from the previous version. Nothing is merged without a review.
 
 It can also be started by hand from the Actions tab, for a subset of captures (`only: chrome:windows,firefox:linux`).
 

@@ -1,16 +1,21 @@
 #Requires -Version 7.4
 <#
 .SYNOPSIS
-    Opens a pull request for every new browser version that Capture.ps1 exported.
+    Adds every new browser version that Capture.ps1 exported to one rolling pull request.
 
 .DESCRIPTION
+    All proposals go to a single branch, -Branch (profiles/pending), and a single pull request. While that pull request is
+    open, each run adds its new versions on top of it, after merging the base branch in; once it is merged or closed, the next
+    run starts the branch again from the base branch. Only that one pull request ever moves the "latest" aliases, so profile
+    pull requests never conflict with each other.
+
     For each <Profile>.json under -ArtifactsDirectory (written next to <Profile>.cs and Latest/<Alias>.cs by the inspector):
-    - skips it when src/Chameleon.Net/Profiles/BuiltIn/<Profile>.cs already exists on the base branch, or when a pull request
-      for it is already open;
-    - otherwise, on branch profiles/<name>: adds the profile, points its "latest" alias at it, builds and runs the offline tests
-      (which put every built-in profile through the inspector), commits, pushes and opens a pull request with the fingerprints,
-      the inspector's findings, the capture notes and the changes from the previous version. A failing build or test run still
-      opens the pull request, as a draft.
+    - skips it when src/Chameleon.Net/Profiles/BuiltIn/<Profile>.cs already exists, on the base branch or in the pull request;
+    - otherwise adds the profile, points its "latest" alias at it, builds and runs the offline tests (which put every built-in
+      profile through the inspector) and commits it. A profile that fails the build or tests is left out, and the run fails
+      once the others are proposed; its capture stays in the workflow artifacts.
+    Then it pushes the branch and opens the pull request, or adds a section per new profile to its description: the
+    fingerprints, the inspector's findings, the capture notes and the changes from the previous version.
 
     Needs git, and gh authenticated through GH_TOKEN with contents and pull request write access.
 
@@ -24,8 +29,11 @@ param(
 
     [string] $BaseBranch = 'master',
 
-    # Build, test and print the pull request bodies in the current working tree, then put back the files it replaced: no branch,
-    # commit, push or pull request.
+    # The branch of the rolling pull request. The script owns it: it is reset and force-pushed when no pull request is open.
+    [string] $Branch = 'profiles/pending',
+
+    # Build, test and print the pull request description in the current working tree, then put back the files it replaced: no
+    # branch, commit, push or pull request.
     [switch] $DryRun
 )
 
@@ -36,6 +44,10 @@ $repository = (Resolve-Path (Join-Path $PSScriptRoot '..' '..')).Path
 $ArtifactsDirectory = (Resolve-Path $ArtifactsDirectory).Path
 Set-Location $repository
 $builtIn = 'src/Chameleon.Net/Profiles/BuiltIn'
+$bot = @('-c', 'user.name=github-actions[bot]', '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com')
+$title = 'Add new built-in profiles'
+# GitHub refuses descriptions over 65536 characters; past this, new sections leave their diff to the Files changed tab.
+$maxBody = 60000
 
 function Invoke-Native {
     param([Parameter(Mandatory)] [string] $Command, [string[]] $Arguments = @())
@@ -65,14 +77,35 @@ function Get-ProfileDiff([string] $Previous, [string] $Property, [string] $NewFi
     (Get-Content $previousFile -Raw).Replace($Previous, $Property) | Set-Content $renamed -NoNewline
     $diff = (& git diff --no-index --no-color --unified=2 -- $renamed $NewFile) -join "`n"
     Remove-Item $renamed
-    return $diff.Length -gt 50000 ? $diff.Substring(0, 50000) + "`n… (truncated)" : $diff
+    return $diff.Length -gt 20000 ? $diff.Substring(0, 20000) + "`n… (truncated)" : $diff
 }
 
-function New-PullRequestBody($Metadata, [string] $Previous, [string] $Diff, [bool] $Tested) {
+function New-PullRequestHeader {
+    $lines = [Collections.Generic.List[string]]::new()
+    $lines.Add('Automated captures of new browser versions with the Chameleon.Net Inspector. Each run of the Profiles workflow adds')
+    $lines.Add('its new versions to this pull request, one section and one commit per profile, so there is a single pull request to')
+    $lines.Add('review and merge however many runs it stays open. Every profile here passed the build and offline tests when it was')
+    $lines.Add('added.')
+    $lines.Add('')
+    $lines.Add('### Review')
+    $lines.Add('- [ ] The User-Agents and client hints are the real browsers'', with no automation or headless tells.')
+    $lines.Add('- [ ] TLS and HTTP/2 changes from the previous versions are expected (check against tls.peet.ws from a real install if in doubt).')
+    $lines.Add('- [ ] Nothing important is missing from the capture notes.')
+    $lines.Add('- [ ] Optional: golden tests with the expected JA4 and Akamai, and the README''s profile list.')
+    return $lines -join "`n"
+}
+
+function New-ProfileSection($Metadata, [string] $Previous, [string] $Diff) {
     $run = $env:GITHUB_RUN_ID ? "[workflow run]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID)" : 'a local run'
     $ja3 = $Metadata.extensionShuffle ? 'changes per connection (extension shuffle)' : "``$($Metadata.ja3Hash)``"
     $lines = [Collections.Generic.List[string]]::new()
-    $lines.Add("Automated capture of **$($Metadata.label)** with the Chameleon.Net Inspector ($run).")
+    # Starts with a blank line: "---" right under the previous text would make it a heading.
+    $lines.Add('')
+    $lines.Add('')
+    $lines.Add('---')
+    $lines.Add("## $($Metadata.property)")
+    $lines.Add('')
+    $lines.Add("**$($Metadata.label)**, from $run.")
     $lines.Add('')
     $lines.Add('| | |')
     $lines.Add('|---|---|')
@@ -83,93 +116,91 @@ function New-PullRequestBody($Metadata, [string] $Previous, [string] $Diff, [boo
     $lines.Add("| JA3 | $ja3 |")
     $lines.Add("| Akamai | ``$($Metadata.akamai)`` |")
     $lines.Add("| Inspector verdict | $($Metadata.verdict) |")
-    $lines.Add("| Build and offline tests | $($Tested ? 'passed' : '**failed**: see the workflow run; this pull request is a draft') |")
 
     if ($Metadata.findings.Count -gt 0) {
         $lines.Add('')
-        $lines.Add('### Inspector findings')
+        $lines.Add('**Inspector findings**')
         $Metadata.findings | ForEach-Object { $lines.Add("- **$($_.severity)** ``$($_.id)``: $($_.message)") }
     }
 
     $lines.Add('')
-    $lines.Add('### Capture notes')
+    $lines.Add('**Capture notes**')
     $Metadata.notes | ForEach-Object { $lines.Add("- $_") }
 
-    if ($Diff) {
-        $lines.Add('')
-        $lines.Add("<details><summary>Changes from <code>$Previous</code></summary>")
-        $lines.Add('')
-        $lines.Add('```diff')
-        $lines.Add($Diff)
-        $lines.Add('```')
-        $lines.Add('</details>')
+    $short = $lines -join "`n"
+    if (-not $Diff) {
+        return @{ Full = $short; Short = $short }
     }
 
     $lines.Add('')
-    $lines.Add('### Review')
-    $lines.Add('- [ ] The User-Agent and client hints are the real browser''s, with no automation or headless tells.')
-    $lines.Add('- [ ] TLS and HTTP/2 changes from the previous version are expected (check against tls.peet.ws from a real install if in doubt).')
-    $lines.Add('- [ ] Nothing important is missing from the capture notes.')
-    $lines.Add('- [ ] Optional: a golden test with the expected JA4 and Akamai, and the README''s profile list.')
-    return $lines -join "`n"
+    $lines.Add("<details><summary>Changes from <code>$Previous</code></summary>")
+    $lines.Add('')
+    $lines.Add('```diff')
+    $lines.Add($Diff)
+    $lines.Add('```')
+    $lines.Add('</details>')
+    return @{ Full = $lines -join "`n"; Short = $short + "`n`nChanges from ``$Previous``: too long for this description, see Files changed." }
 }
 
-$exports = @(Get-ChildItem $ArtifactsDirectory -Recurse -File | Where-Object Extension -eq '.json')
+$exports = @(Get-ChildItem $ArtifactsDirectory -Recurse -File | Where-Object Extension -eq '.json' | Sort-Object Name)
 if ($exports.Count -eq 0) {
     Write-Host 'Nothing was exported.'
     return
 }
 
 Invoke-Native git @('fetch', '-q', 'origin', $BaseBranch)
+$pullRequest = $null
 if (-not $DryRun) {
     Invoke-Native gh @('label', 'create', 'profile', '--description', 'Automated browser profile capture', '--color', '0E8A16', '--force')
+
+    $open = @(& gh pr list --head $Branch --base $BaseBranch --state open --limit 1 --json 'number,body' | ConvertFrom-Json)
+    if ($LASTEXITCODE -ne 0) {
+        throw "gh pr list exited with $LASTEXITCODE."
+    }
+
+    if ($open.Count -gt 0) {
+        # Carry on the open pull request, brought up to date so the new profiles build and test against the base branch.
+        $pullRequest = $open[0]
+        Write-Host "Adding to pull request #$($pullRequest.number) ($Branch)."
+        Invoke-Native git @('fetch', '-q', 'origin', $Branch)
+        Invoke-Native git @('checkout', '-q', '-B', $Branch, "origin/$Branch")
+        & git merge-base --is-ancestor "origin/$BaseBranch" HEAD
+        if ($LASTEXITCODE -ne 0) {
+            Invoke-Native git ($bot + @('merge', '-q', '--no-edit', "origin/$BaseBranch"))
+        }
+    } else {
+        Invoke-Native git @('checkout', '-q', '-B', $Branch, "origin/$BaseBranch")
+    }
 }
 
-$failures = 0
+$sections = [Collections.Generic.List[hashtable]]::new()
+$failed = [Collections.Generic.List[string]]::new()
+$replaced = [Collections.Generic.List[hashtable]]::new()
 foreach ($file in $exports) {
     $metadata = Get-Content $file.FullName -Raw | ConvertFrom-Json
     $property = $metadata.property
     $target = "$builtIn/$property.cs"
     $aliasTarget = "$builtIn/Latest/$($metadata.alias).cs"
-    $branch = "profiles/$($metadata.name -replace '_', '-')"
 
-    & git cat-file -e "origin/${BaseBranch}:$target" 2>$null
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "$property is already built in."
-        continue
-    }
-
-    if (-not $DryRun -and (& gh pr list --head $branch --state open --json number --jq 'length') -ne '0') {
-        Write-Host "$property already has an open pull request ($branch)."
+    if (Test-Path $target) {
+        Write-Host "$property is already built in or proposed."
         continue
     }
 
     Write-Host "Proposing $property ($($metadata.label))"
-    if ($DryRun) {
-        $saved = @($target, $aliasTarget) | ForEach-Object { @{ Path = $_; Content = (Test-Path $_) ? (Get-Content $_ -Raw) : $null } }
-    } else {
-        Invoke-Native git @('checkout', '-q', '-B', $branch, "origin/$BaseBranch")
-    }
-
+    $saved = @($target, $aliasTarget) | ForEach-Object { @{ Path = $_; Content = (Test-Path $_) ? (Get-Content $_ -Raw) : $null } }
     $previous = Get-AliasTarget $aliasTarget
     New-Item -ItemType Directory -Force (Split-Path $aliasTarget) | Out-Null
     Copy-Item (Join-Path $file.DirectoryName "$property.cs") $target
     Copy-Item (Join-Path $file.DirectoryName 'Latest' "$($metadata.alias).cs") $aliasTarget
     $diff = Get-ProfileDiff $previous $property $target
 
-    $tested = $true
     try {
         Invoke-Native dotnet @('build', 'Chameleon.Net.slnx', '-c', 'Release', '-v', 'q', '-nologo')
         Invoke-Native dotnet @('test', '--solution', 'Chameleon.Net.slnx', '-c', 'Release', '--no-build')
     } catch {
-        Write-Warning "$property doesn't pass the build and offline tests: $_"
-        $tested = $false
-        $failures++
-    }
-
-    $body = New-PullRequestBody $metadata $previous $diff $tested
-    if ($DryRun) {
-        Write-Host $body
+        Write-Warning "$property doesn't pass the build and offline tests, so it is left out: $_"
+        $failed.Add($property)
         foreach ($entry in $saved) {
             if ($null -eq $entry.Content) { Remove-Item $entry.Path } else { Set-Content $entry.Path $entry.Content -NoNewline }
         }
@@ -177,26 +208,56 @@ foreach ($file in $exports) {
         continue
     }
 
-    Invoke-Native git @('add', '--', $target, $aliasTarget)
-    Invoke-Native git @('-c', 'user.name=github-actions[bot]', '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com',
-        'commit', '-q', '-m', "Add the $property built-in profile", '-m', "Captured from $($metadata.label) by eng/profile-capture.")
-    Invoke-Native git @('push', '-q', '--force', 'origin', $branch)
-
-    $bodyFile = New-TemporaryFile
-    Set-Content $bodyFile $body
-    $arguments = @('pr', 'create', '--base', $BaseBranch, '--head', $branch, '--title', "Add the $property built-in profile", '--body-file', $bodyFile, '--label', 'profile')
-    if (-not $tested) {
-        $arguments += '--draft'
+    $sections.Add((New-ProfileSection $metadata $previous $diff))
+    if ($DryRun) {
+        $replaced.AddRange([hashtable[]] $saved)
+        continue
     }
 
-    Invoke-Native gh $arguments
-    Remove-Item $bodyFile
+    Invoke-Native git @('add', '--', $target, $aliasTarget)
+    Invoke-Native git ($bot + @('commit', '-q', '-m', "Add the $property built-in profile", '-m', "Captured from $($metadata.label) by eng/profile-capture."))
+}
+
+if ($sections.Count -gt 0) {
+    $start = $pullRequest ? $pullRequest.body : (New-PullRequestHeader)
+    $body = $start + (($sections | ForEach-Object Full) -join "`n")
+    if ($body.Length -gt $maxBody) {
+        $body = $start + (($sections | ForEach-Object Short) -join "`n")
+    }
+
+    if ($DryRun) {
+        Write-Host $body
+        # Last saved first, so a file replaced twice ends up as it was before the first.
+        for ($i = $replaced.Count - 1; $i -ge 0; $i--) {
+            $entry = $replaced[$i]
+            if ($null -eq $entry.Content) { Remove-Item $entry.Path } else { Set-Content $entry.Path $entry.Content -NoNewline }
+        }
+    } else {
+        Invoke-Native git @('push', '-q', '--force', 'origin', $Branch)
+
+        $bodyFile = New-TemporaryFile
+        if ($body.Length -gt 65000) {
+            Write-Warning 'The pull request description is full: the new profiles are in its commits but not described there.'
+            $body = $start
+        }
+
+        Set-Content $bodyFile $body
+        if ($pullRequest) {
+            Invoke-Native gh @('pr', 'edit', "$($pullRequest.number)", '--body-file', $bodyFile)
+        } else {
+            Invoke-Native gh @('pr', 'create', '--base', $BaseBranch, '--head', $Branch, '--title', $title, '--body-file', $bodyFile, '--label', 'profile')
+        }
+
+        Remove-Item $bodyFile
+    }
+} else {
+    Write-Host 'No new profile to propose.'
 }
 
 if (-not $DryRun) {
     Invoke-Native git @('checkout', '-q', '--detach', "origin/$BaseBranch")
 }
 
-if ($failures -gt 0) {
-    throw "$failures proposed profile(s) failed the build or tests; their pull requests are drafts."
+if ($failed.Count -gt 0) {
+    throw "$($failed.Count) profile(s) failed the build or tests and were left out of the pull request: $($failed -join ', '). Their captures are in the workflow artifacts."
 }
