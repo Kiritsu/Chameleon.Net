@@ -2,6 +2,6 @@ namespace Chameleon.Net.Profiles;
 
 public static partial class BuiltInProfiles
 {
-    /// <summary>The latest built-in Edge on Linux: <see cref="Edge158Linux"/>. Moves to each new version.</summary>
-    public static ClientProfile EdgeLinux => Edge158Linux;
+    /// <summary>The latest built-in Edge on Linux: <see cref="Edge159Linux"/>. Moves to each new version.</summary>
+    public static ClientProfile EdgeLinux => Edge159Linux;
 }
