@@ -66,34 +66,35 @@ public sealed class Http2Tests
     }
 
     /// <summary>Three responses fill the connection window between them before the first is read: what it consumes stays below the
-    /// connection threshold, so without a way out nothing more would come for it.</summary>
+    /// connection threshold, so without a way out nothing more would come for it. Requested together, so the server interleaves them.
+    /// Each is under half the connection window (OkHttp's 16 MiB, Chrome's 15): two unread responses can't fill it alone, or nothing
+    /// could make room for the one being read (OkHttp's stream window is the whole connection window).</summary>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ResponsesReadOneAfterAnotherDoNotStall(bool chrome)
     {
-        const int size = 8 * 1024 * 1024;
+        const int size = 7 * 1024 * 1024;
         await using var server = await StartAsync();
         using var client = Client(chrome ? BuiltInProfiles.Chrome154Windows : BuiltInProfiles.OkHttp4Android13);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
 
-        var responses = new List<HttpResponseMessage>();
+        var requests = Enumerable.Range(0, 3)
+            .Select(_ => client.GetAsync(server.Url($"/bytes?size={size}"), HttpCompletionOption.ResponseHeadersRead, timeout.Token))
+            .ToList();
         try
         {
-            for (var i = 0; i < 3; i++)
+            await Task.WhenAll(requests);
+            foreach (var request in requests)
             {
-                responses.Add(await client.GetAsync(server.Url($"/bytes?size={size}"), HttpCompletionOption.ResponseHeadersRead, timeout.Token));
-            }
-
-            foreach (var response in responses)
-            {
+                var response = await request;
                 Assert.Equal(size, (await response.Content.ReadAsByteArrayAsync(timeout.Token)).Length);
             }
         }
         finally
         {
-            responses.ForEach(static response => response.Dispose());
+            requests.Where(static request => request.IsCompletedSuccessfully).ToList().ForEach(static request => request.Result.Dispose());
         }
     }
 
