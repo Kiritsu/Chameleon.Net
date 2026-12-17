@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using Chameleon.Net.Http;
 using Chameleon.Net.Profiles;
 using Chameleon.Net.Tests.Support;
@@ -9,6 +10,9 @@ namespace Chameleon.Net.Tests.Http;
 public sealed class ProxyTests
 {
     private static readonly NetworkCredential Credentials = new("user", "p@ss");
+
+    /// <summary>The user ID a SOCKS4 proxy requires.</summary>
+    private static readonly NetworkCredential Socks4User = new("alice", string.Empty);
 
     private static CancellationToken CancellationToken => TestContext.Current.CancellationToken;
 
@@ -120,6 +124,115 @@ public sealed class ProxyTests
         var exception = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync(target.Url("/"), CancellationToken));
 
         Assert.Equal(HttpRequestError.ProxyTunnelError, exception.HttpRequestError);
+    }
+
+    [Fact]
+    public async Task Socks4SendsItsUserIdAndCarriesHttp2()
+    {
+        await using var target = await KestrelHttp2Server.StartAsync(static app => app.MapGet("/", static () => "h2 via socks4"));
+        await using var proxy = new LoopbackProxy(ProxyKind.Socks4, Socks4User);
+        using var client = Client(new FixedProxy(proxy.Uri("alice")));
+        client.DefaultRequestVersion = HttpVersion.Version20;
+        client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact;
+
+        using var response = await client.GetAsync(target.Url("/"), CancellationToken);
+
+        Assert.Equal(HttpVersion.Version20, response.Version);
+        Assert.Equal("h2 via socks4", await response.Content.ReadAsStringAsync(CancellationToken));
+        Assert.Equal($"userid=alice ip=127.0.0.1 target=127.0.0.1:{target.Url("/").Port}", Assert.Single(proxy.Handshakes));
+    }
+
+    /// <summary>The user ID can come from <see cref="IWebProxy.Credentials"/>; SOCKS4 has nowhere to send its password.</summary>
+    [Fact]
+    public async Task Socks4UserIdCanComeFromTheWebProxy()
+    {
+        await using var target = new LoopbackHttpServer(static _ => Reply.Ok("ok"));
+        await using var proxy = new LoopbackProxy(ProxyKind.Socks4, Socks4User);
+        using var client = Client(new FixedProxy(proxy.Uri()) { Credentials = new NetworkCredential("alice", "unused") });
+
+        Assert.Equal("ok", await client.GetStringAsync(target.Url("/"), CancellationToken));
+        Assert.Equal($"userid=alice ip=127.0.0.1 target=127.0.0.1:{target.Port}", Assert.Single(proxy.Handshakes));
+    }
+
+    [Fact]
+    public async Task Socks4ResolvesHostNamesLocallyToIPv4()
+    {
+        await using var target = new LoopbackHttpServer(static _ => Reply.Ok("resolved locally"));
+        await using var proxy = new LoopbackProxy(ProxyKind.Socks4);
+        using var client = Client(new FixedProxy(proxy.Uri()));
+
+        Assert.Equal("resolved locally", await client.GetStringAsync(new Uri($"http://localhost:{target.Port}/"), CancellationToken));
+        Assert.Equal($"userid= ip=127.0.0.1 target=127.0.0.1:{target.Port}", Assert.Single(proxy.Handshakes));
+    }
+
+    [Fact]
+    public async Task Socks4aLeavesHostNameResolutionToTheProxy()
+    {
+        await using var target = new LoopbackHttpServer(static _ => Reply.Ok("resolved remotely"));
+        await using var proxy = new LoopbackProxy(ProxyKind.Socks4);
+        using var client = Client(new FixedProxy(proxy.Uri(scheme: "socks4a")));
+
+        Assert.Equal("resolved remotely", await client.GetStringAsync(new Uri($"http://localhost:{target.Port}/"), CancellationToken));
+        Assert.Equal($"userid= ip=0.0.0.1 target=localhost:{target.Port}", Assert.Single(proxy.Handshakes));
+    }
+
+    [Fact]
+    public async Task Socks4WithTheWrongUserIdIsAProxyTunnelError()
+    {
+        await using var target = new LoopbackHttpServer(static _ => Reply.Ok("unreachable"));
+        await using var proxy = new LoopbackProxy(ProxyKind.Socks4, Socks4User);
+        using var client = Client(new FixedProxy(proxy.Uri("bob")));
+
+        var exception = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync(target.Url("/"), CancellationToken));
+
+        Assert.Equal(HttpRequestError.ProxyTunnelError, exception.HttpRequestError);
+        Assert.Contains("different user ID", exception.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>Plain SOCKS4 looks host names up itself: a failed lookup reads like one on a direct connection.</summary>
+    [Fact]
+    public async Task Socks4LookupFailureIsAConnectionError()
+    {
+        await using var proxy = new LoopbackProxy(ProxyKind.Socks4);
+        using var client = Client(new FixedProxy(proxy.Uri()));
+
+        var exception = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync(new Uri("http://unresolvable.invalid/"), CancellationToken));
+
+        Assert.Equal(HttpRequestError.ConnectionError, exception.HttpRequestError);
+        Assert.IsType<SocketException>(exception.InnerException);
+        Assert.Empty(proxy.Handshakes);
+    }
+
+    [Theory]
+    [InlineData("socks4")]
+    [InlineData("socks4a")]
+    public void Socks4PasswordsInTheProxyUriAreRejectedUpFront(string scheme)
+    {
+        var exception = Assert.Throws<NotSupportedException>(() =>
+            new ChameleonHttpMessageHandler(BuiltInProfiles.OkHttp4Android13, new ChameleonOptions { Proxy = new WebProxy($"{scheme}://alice:secret@proxy.example:1080") }));
+
+        Assert.DoesNotContain("secret", exception.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A custom <see cref="IWebProxy"/> names its proxy per request, so the password is caught there.</summary>
+    [Fact]
+    public async Task Socks4PasswordFromACustomWebProxyIsRejectedBeforeConnecting()
+    {
+        await using var proxy = new LoopbackProxy(ProxyKind.Socks4);
+        using var client = Client(new FixedProxy(proxy.Uri("alice:secret")));
+
+        await Assert.ThrowsAsync<NotSupportedException>(() => client.GetStringAsync(new Uri("http://127.0.0.1:9/"), CancellationToken));
+
+        Assert.Empty(proxy.Handshakes);
+    }
+
+    [Theory]
+    [InlineData("socks4://alice@proxy.example:1080")]
+    [InlineData("socks4://alice:@proxy.example:1080")]
+    [InlineData("socks4a://proxy.example")]
+    public void Socks4ProxiesAreAccepted(string proxyUri)
+    {
+        using var handler = new ChameleonHttpMessageHandler(BuiltInProfiles.OkHttp4Android13, new ChameleonOptions { Proxy = new WebProxy(proxyUri) });
     }
 
     [Fact]

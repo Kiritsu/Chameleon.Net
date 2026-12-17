@@ -35,8 +35,8 @@ reproduces a real client's fingerprint on every one of them.
 
 A request goes through four layers. Each one is driven by the profile:
 
-1. **Transport**: a TCP connection, possibly through an HTTP (CONNECT) or SOCKS5 proxy. The proxy doesn't change what
-   the target sees.
+1. **Transport**: a TCP connection, possibly through an HTTP (CONNECT), SOCKS4 or SOCKS5 proxy. The proxy doesn't
+   change what the target sees.
 2. **TLS**, by [BouncyCastle](https://www.bouncycastle.org/) rather than the OS:
    - The profile supplies the content (cipher suites, groups, signature algorithms, ALPN...). BouncyCastle runs the
      handshake and owns the key schedule.
@@ -150,7 +150,12 @@ var connector = new ChameleonWebSocketConnector(options);
 - **`ProfileSelector`**: `FixedProfileSelector`, `RoundRobinProfileSelector`, `RandomProfileSelector` (optionally
   weighted with `WeightedProfile`). Chosen per new connection.
 - **`Proxy`**: `http://` proxies (CONNECT for https and wss, absolute-form requests for plain http, like OkHttp) and
-  `socks5://` proxies, with credentials from the URI or `IWebProxy.Credentials`.
+  `socks5://` proxies, with credentials from the URI or `IWebProxy.Credentials`. Also `socks4://userid@host:1080` and
+  `socks4a://`:
+  - SOCKS4 reaches IPv4 addresses only and takes a user ID but no password; a password in the URI is rejected.
+  - Plain `socks4://` looks host names up with your own DNS, which reveals them locally and can return different
+    addresses than the proxy's location would. `socks4a://` (or `socks5://`) lets the proxy resolve them.
+  - SOCKS URIs without a port use 1080.
 - **`Cookies`**: a `CookieContainer`, sent at the profile's position and filled from `Set-Cookie`.
 - **`TlsSessionResumption`** (on by default) and **`TlsSessionCache`**: give the handler and the WebSocket connector
   the same cache and the WebSocket connection resumes the TLS session of earlier requests, as one OkHttpClient does.

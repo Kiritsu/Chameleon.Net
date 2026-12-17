@@ -9,9 +9,12 @@ internal enum ProxyKind
 {
     HttpConnect,
     Socks5,
+
+    /// <summary>SOCKS4 and SOCKS4a: a 0.0.0.x address means a host name follows.</summary>
+    Socks4,
 }
 
-/// <summary>Minimal HTTP CONNECT or SOCKS5 proxy on loopback: records what the client sent, then relays bytes to the real target.</summary>
+/// <summary>Minimal HTTP CONNECT, SOCKS4(a) or SOCKS5 proxy on loopback: records what the client sent, then relays bytes to the real target.</summary>
 internal sealed class LoopbackProxy : IAsyncDisposable
 {
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
@@ -20,7 +23,7 @@ internal sealed class LoopbackProxy : IAsyncDisposable
     private readonly NetworkCredential? _required;
     private readonly Task _accepting;
 
-    /// <param name="requiredCredentials">When set, clients must authenticate with exactly these.</param>
+    /// <param name="requiredCredentials">When set, clients must authenticate with exactly these (SOCKS4: send this user name as user ID).</param>
     public LoopbackProxy(ProxyKind kind, NetworkCredential? requiredCredentials = null)
     {
         _kind = kind;
@@ -31,11 +34,23 @@ internal sealed class LoopbackProxy : IAsyncDisposable
 
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
 
-    /// <summary>CONNECT: the raw request head. SOCKS5: "methods=0,2 user=u target=host:port".</summary>
+    /// <summary>CONNECT: the raw request head. SOCKS5: "methods=0,2 user=u target=host:port". SOCKS4: "userid=u ip=a.b.c.d target=host:port".</summary>
     public ConcurrentQueue<string> Handshakes { get; } = new();
 
-    public Uri Uri(string? userInfo = null) =>
-        new($"{(_kind == ProxyKind.Socks5 ? "socks5" : "http")}://{(userInfo is null ? string.Empty : userInfo + "@")}127.0.0.1:{Port}");
+    /// <summary>SOCKS4: the status sent when the user ID is acceptable; anything but 0x5A refuses the request.</summary>
+    public byte Socks4Reply { get; init; } = 0x5A;
+
+    /// <param name="scheme">Defaults to the kind's own: http, socks5 or socks4.</param>
+    public Uri Uri(string? userInfo = null, string? scheme = null)
+    {
+        scheme ??= _kind switch
+        {
+            ProxyKind.Socks5 => "socks5",
+            ProxyKind.Socks4 => "socks4",
+            _ => "http",
+        };
+        return new($"{scheme}://{(userInfo is null ? string.Empty : userInfo + "@")}127.0.0.1:{Port}");
+    }
 
     public async ValueTask DisposeAsync()
     {
@@ -74,7 +89,12 @@ internal sealed class LoopbackProxy : IAsyncDisposable
         var stream = client.GetStream();
         try
         {
-            var target = _kind == ProxyKind.HttpConnect ? await ConnectHandshakeAsync(stream) : await Socks5HandshakeAsync(stream);
+            var target = _kind switch
+            {
+                ProxyKind.HttpConnect => await ConnectHandshakeAsync(stream),
+                ProxyKind.Socks4 => await Socks4HandshakeAsync(stream),
+                _ => await Socks5HandshakeAsync(stream),
+            };
             if (target is null)
             {
                 return;
@@ -171,6 +191,44 @@ internal sealed class LoopbackProxy : IAsyncDisposable
         await upstream.ConnectAsync(host, port);
         await stream.WriteAsync(new byte[] { 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 });
         return upstream;
+    }
+
+    private async Task<TcpClient?> Socks4HandshakeAsync(NetworkStream stream)
+    {
+        // VN, CD, DSTPORT, DSTIP, USERID, NUL; SOCKS4a: DSTIP 0.0.0.x, then the host name and a NUL.
+        var head = await ReadAsync(stream, 8);
+        var port = (head[2] << 8) | head[3];
+        var address = new IPAddress(head[4..8]);
+        var userId = Encoding.UTF8.GetString(await ReadNulTerminatedAsync(stream));
+        var host = head[4..7].All(static b => b == 0) && head[7] != 0
+            ? Encoding.ASCII.GetString(await ReadNulTerminatedAsync(stream))
+            : address.ToString();
+        Handshakes.Enqueue(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"userid={userId} ip={address} target={host}:{port}"));
+
+        var status = head[0] != 4 || head[1] != 1 ? (byte)0x5B
+            : _required is not null && userId != _required.UserName ? (byte)0x5D
+            : Socks4Reply;
+        if (status != 0x5A)
+        {
+            await stream.WriteAsync(new byte[] { 0, status, 0, 0, 0, 0, 0, 0 });
+            return null;
+        }
+
+        var upstream = new TcpClient();
+        await upstream.ConnectAsync(host, port);
+        await stream.WriteAsync(new byte[] { 0, 0x5A, 0, 0, 0, 0, 0, 0 });
+        return upstream;
+    }
+
+    private static async Task<byte[]> ReadNulTerminatedAsync(Stream stream)
+    {
+        var bytes = new List<byte>();
+        for (var next = (await ReadAsync(stream, 1))[0]; next != 0; next = (await ReadAsync(stream, 1))[0])
+        {
+            bytes.Add(next);
+        }
+
+        return [.. bytes];
     }
 
     private static async Task<byte[]> ReadAsync(Stream stream, int count)
