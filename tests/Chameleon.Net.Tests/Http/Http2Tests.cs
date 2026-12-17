@@ -65,6 +65,39 @@ public sealed class Http2Tests
         Assert.True(body.Select(static (value, index) => value == (byte)(index % 251)).All(static ok => ok));
     }
 
+    /// <summary>Three responses fill the connection window between them before the first is read: what it consumes stays below the
+    /// connection threshold, so without a way out nothing more would come for it. Requested together, so the server interleaves them.
+    /// Each is under half the connection window (OkHttp's 16 MiB, Chrome's 15): two unread responses can't fill it alone, or nothing
+    /// could make room for the one being read (OkHttp's stream window is the whole connection window).</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ResponsesReadOneAfterAnotherDoNotStall(bool chrome)
+    {
+        const int size = 7 * 1024 * 1024;
+        await using var server = await StartAsync();
+        using var client = Client(chrome ? BuiltInProfiles.Chrome154Windows : BuiltInProfiles.OkHttp4Android13);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+
+        var requests = Enumerable.Range(0, 3)
+            .Select(_ => client.GetAsync(server.Url($"/bytes?size={size}"), HttpCompletionOption.ResponseHeadersRead, timeout.Token))
+            .ToList();
+        try
+        {
+            await Task.WhenAll(requests);
+            foreach (var request in requests)
+            {
+                var response = await request;
+                Assert.Equal(size, (await response.Content.ReadAsByteArrayAsync(timeout.Token)).Length);
+            }
+        }
+        finally
+        {
+            requests.Where(static request => request.IsCompletedSuccessfully).ToList().ForEach(static request => request.Result.Dispose());
+        }
+    }
+
     [Fact]
     public async Task TrailersAreExposedAfterTheBody()
     {
@@ -134,7 +167,7 @@ public sealed class Http2Tests
         Assert.Equal("hello h2", await client.GetStringAsync(server.Url("/hello"), CancellationToken));
     }
 
-    private static HttpClient Client() => new(new ChameleonHttpMessageHandler(BuiltInProfiles.OkHttp4Android13))
+    private static HttpClient Client(ClientProfile? profile = null) => new(new ChameleonHttpMessageHandler(profile ?? BuiltInProfiles.OkHttp4Android13))
     {
         DefaultRequestVersion = HttpVersion.Version20,
         DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact,
