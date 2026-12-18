@@ -4,6 +4,7 @@ using System.Net.WebSockets;
 using Chameleon.Net.Profiles;
 using Chameleon.Net.Tests.Support;
 using Chameleon.Net.WebSockets;
+using Microsoft.AspNetCore.Builder;
 
 namespace Chameleon.Net.Tests.WebSockets;
 
@@ -27,6 +28,47 @@ public sealed class WebSocketOptionsTests
         Assert.Equal("through the proxy", await webSocket.ReceiveTextAsync(CancellationToken));
         // ws:// is plain http: OkHttp sends the upgrade to the proxy in absolute form rather than tunnelling.
         Assert.StartsWith($"GET http://127.0.0.1:{server.Port}/chat?room=1 HTTP/1.1", Assert.Single(proxy.Handshakes), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ConnectsThroughAnHttpsProxy()
+    {
+        using var certificate = TestCertificates.SelfSigned();
+        await using var server = new LoopbackWebSocketServer();
+        await using var proxy = new LoopbackProxy(ProxyKind.HttpConnect, certificate: certificate);
+        var connector = new ChameleonWebSocketConnector(new ChameleonOptions { Proxy = new FixedProxy(proxy.Uri()), CertificateValidator = new TrustAnyCertificate() });
+
+        using var webSocket = await connector.ConnectAsync(server.Uri, Profile, cancellationToken: CancellationToken);
+        await webSocket.SendTextAsync("ws over tls", CancellationToken);
+
+        Assert.Equal("ws over tls", await webSocket.ReceiveTextAsync(CancellationToken));
+        Assert.StartsWith($"GET http://127.0.0.1:{server.Port}/chat?room=1 HTTP/1.1", Assert.Single(proxy.Handshakes), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SecureWebSocketsAreTunnelledThroughAnHttpsProxy()
+    {
+        using var certificate = TestCertificates.SelfSigned();
+        await using var server = await KestrelHttp2Server.StartAsync(
+            static app =>
+            {
+                app.UseWebSockets();
+                app.Map("/ws", static async context =>
+                {
+                    using var accepted = await context.WebSockets.AcceptWebSocketAsync();
+                    await accepted.SendTextAsync(await accepted.ReceiveTextAsync(context.RequestAborted), context.RequestAborted);
+                });
+            },
+            certificate: certificate);
+        await using var proxy = new LoopbackProxy(ProxyKind.HttpConnect, certificate: certificate);
+        var connector = new ChameleonWebSocketConnector(new ChameleonOptions { Proxy = new FixedProxy(proxy.Uri()), CertificateValidator = new TrustAnyCertificate() });
+        var port = server.Url("/").Port;
+
+        using var webSocket = await connector.ConnectAsync(new Uri($"wss://127.0.0.1:{port}/ws"), Profile, cancellationToken: CancellationToken);
+        await webSocket.SendTextAsync("tls in tls", CancellationToken);
+
+        Assert.Equal("tls in tls", await webSocket.ReceiveTextAsync(CancellationToken));
+        Assert.StartsWith($"CONNECT 127.0.0.1:{port} HTTP/1.1", Assert.Single(proxy.Handshakes), StringComparison.Ordinal);
     }
 
     [Fact]

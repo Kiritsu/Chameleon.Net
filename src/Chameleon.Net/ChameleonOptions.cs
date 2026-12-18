@@ -15,6 +15,8 @@ public sealed class ChameleonOptions
     /// (<c>socks5://user:pass@host:1080</c>). Credentials come from the proxy URI or <see cref="IWebProxy.Credentials"/> and are sent preemptively.
     /// SOCKS4 proxies (<c>socks4://userid@host:1080</c>) reach IPv4 only and take a user ID but no password; plain <c>socks4</c> resolves host names
     /// locally, <c>socks4a</c> leaves that to the proxy. SOCKS URIs without a port use 1080.
+    /// <c>https</c> proxies are HTTP proxies reached over TLS, with the profile's ClientHello; <see cref="CertificateValidator"/> then checks the
+    /// proxy's certificate as well, against the proxy's host name.
     /// The TLS and HTTP fingerprints seen by the target are unchanged.</summary>
     public IWebProxy? Proxy { get; set; }
 

@@ -1,8 +1,10 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
 using Chameleon.Net.Http;
 using Chameleon.Net.Profiles;
 using Chameleon.Net.Tests.Support;
+using Chameleon.Net.Tls;
 using Microsoft.AspNetCore.Builder;
 
 namespace Chameleon.Net.Tests.Http;
@@ -250,13 +252,149 @@ public sealed class ProxyTests
         Assert.Equal("h2 via proxy", await response.Content.ReadAsStringAsync(CancellationToken));
     }
 
+    /// <summary>TLS to the target inside TLS to the proxy. Each certificate is checked against its own host, and HTTP/2 is negotiated with the
+    /// target but never offered to the proxy.</summary>
     [Fact]
-    public void HttpsProxiesAreRejectedUpFront()
+    public async Task HttpsProxyTunnelsTlsInsideTls()
     {
-        Assert.Throws<NotSupportedException>(() =>
-            new ChameleonHttpMessageHandler(BuiltInProfiles.OkHttp4Android13, new ChameleonOptions { Proxy = new WebProxy("https://proxy.example:443") }));
+        using var certificate = TestCertificates.SelfSigned();
+        var large = new string('x', 300_000);
+        await using var target = await KestrelHttp2Server.StartAsync(app => app.MapGet("/", () => large), certificate: certificate);
+        await using var proxy = new LoopbackProxy(ProxyKind.HttpConnect, Credentials, certificate);
+        var validator = new RecordingValidator();
+        using var client = Client(new FixedProxy(proxy.Uri("user:p%40ss")), validator);
+        client.DefaultRequestVersion = HttpVersion.Version20;
+
+        var port = target.Url("/").Port;
+        using var response = await client.GetAsync(new Uri($"https://localhost:{port}/"), CancellationToken);
+
+        Assert.Equal(HttpVersion.Version20, response.Version);
+        Assert.Equal(large, await response.Content.ReadAsStringAsync(CancellationToken));
+        Assert.Equal(["127.0.0.1", "localhost"], validator.Hosts);
+        Assert.Equal("http/1.1", Assert.Single(proxy.NegotiatedProtocols));
+        var lines = Assert.Single(proxy.Handshakes).Split("\r\n");
+        Assert.Equal($"CONNECT localhost:{port} HTTP/1.1", lines[0]);
+        Assert.Contains("Proxy-Authorization: Basic dXNlcjpwQHNz", lines);
     }
 
-    private static HttpClient Client(IWebProxy proxy) =>
-        new(new ChameleonHttpMessageHandler(BuiltInProfiles.OkHttp4Android13, new ChameleonOptions { Proxy = proxy }));
+    [Fact]
+    public async Task HttpsProxyReceivesPlainHttpInAbsoluteForm()
+    {
+        using var certificate = TestCertificates.SelfSigned();
+        await using var target = new LoopbackHttpServer(static _ => Reply.Ok("via tls proxy"));
+        await using var proxy = new LoopbackProxy(ProxyKind.HttpConnect, Credentials, certificate);
+        using var client = Client(new FixedProxy(proxy.Uri("user:p%40ss")), new TrustAnyCertificate());
+
+        Assert.Equal("via tls proxy", await client.GetStringAsync(target.Url("/a?b=1"), CancellationToken));
+
+        var lines = Assert.Single(proxy.Handshakes).Split("\r\n");
+        Assert.Equal($"GET http://127.0.0.1:{target.Port}/a?b=1 HTTP/1.1", lines[0]);
+        Assert.Contains("Proxy-Authorization: Basic dXNlcjpwQHNz", lines);
+    }
+
+    /// <summary>Many proxies hang up without a TLS close_notify (so does <see cref="LoopbackProxy"/>). The hop behind the proxy is plain http
+    /// and couldn't reveal a truncated body anyway, so that ends a body without a length, as it does through an http proxy.</summary>
+    [Fact]
+    public async Task HttpsProxyMayEndACloseDelimitedBodyWithoutCloseNotify()
+    {
+        using var certificate = TestCertificates.SelfSigned();
+        await using var target = new LoopbackHttpServer(static _ => Reply.Raw("HTTP/1.1 200 OK\r\n\r\nwhole body", close: true));
+        await using var proxy = new LoopbackProxy(ProxyKind.HttpConnect, certificate: certificate);
+        using var client = Client(new FixedProxy(proxy.Uri()), new TrustAnyCertificate());
+
+        Assert.Equal("whole body", await client.GetStringAsync(target.Url("/"), CancellationToken));
+    }
+
+    /// <summary>A known length still exposes a truncated body.</summary>
+    [Fact]
+    public async Task HttpsProxyCuttingABodyWithALengthShortIsAnError()
+    {
+        using var certificate = TestCertificates.SelfSigned();
+        await using var target = new LoopbackHttpServer(static _ => Reply.Raw("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial", close: true));
+        await using var proxy = new LoopbackProxy(ProxyKind.HttpConnect, certificate: certificate);
+        using var client = Client(new FixedProxy(proxy.Uri()), new TrustAnyCertificate());
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync(target.Url("/"), CancellationToken));
+    }
+
+    /// <summary>With an https target, a missing close_notify may mean someone cut the body short, whether or not there is a proxy on the way.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HttpsTargetsMustEndACloseDelimitedBodyWithCloseNotify(bool throughProxy)
+    {
+        using var certificate = TestCertificates.SelfSigned();
+        await using var target = new LoopbackHttpServer(static _ => Reply.Raw("HTTP/1.1 200 OK\r\n\r\nmaybe truncated", close: true), certificate);
+        await using var proxy = new LoopbackProxy(ProxyKind.HttpConnect, certificate: certificate);
+        using var client = Client(throughProxy ? new FixedProxy(proxy.Uri()) : null, new TrustAnyCertificate());
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync(target.Url("/"), CancellationToken));
+    }
+
+    [Fact]
+    public async Task HttpsProxyRejectingTheCredentialsIsAProxyTunnelError()
+    {
+        using var certificate = TestCertificates.SelfSigned();
+        await using var proxy = new LoopbackProxy(ProxyKind.HttpConnect, Credentials, certificate);
+        using var client = Client(new FixedProxy(proxy.Uri("user:wrong")), new TrustAnyCertificate());
+
+        var exception = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync(new Uri("https://target.example/"), CancellationToken));
+
+        Assert.Equal(HttpRequestError.ProxyTunnelError, exception.HttpRequestError);
+        Assert.Equal(HttpStatusCode.ProxyAuthenticationRequired, exception.StatusCode);
+    }
+
+    /// <summary>The error names the proxy, not the target, and no credentials reach a proxy that can't prove who it is.</summary>
+    [Theory]
+    [InlineData("https://target.example/")]
+    [InlineData("http://target.example/")]
+    public async Task UntrustedHttpsProxyIsASecureConnectionError(string target)
+    {
+        using var certificate = TestCertificates.SelfSigned();
+        await using var proxy = new LoopbackProxy(ProxyKind.HttpConnect, Credentials, certificate);
+        using var client = Client(new FixedProxy(proxy.Uri("user:p%40ss")));
+
+        var exception = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync(new Uri(target), CancellationToken));
+
+        Assert.Equal(HttpRequestError.SecureConnectionError, exception.HttpRequestError);
+        Assert.Contains($"proxy 127.0.0.1:{proxy.Port}", exception.Message, StringComparison.Ordinal);
+        Assert.Empty(proxy.Handshakes);
+    }
+
+    /// <summary>Accepts TCP connections but never answers the ClientHello.</summary>
+    [Fact]
+    public async Task ConnectTimeoutCoversTheTlsHandshakeWithTheProxy()
+    {
+        using var silent = new TcpListener(IPAddress.Loopback, 0);
+        silent.Start();
+        var port = ((IPEndPoint)silent.LocalEndpoint).Port;
+        using var client = new HttpClient(new ChameleonHttpMessageHandler(BuiltInProfiles.OkHttp4Android13, new ChameleonOptions
+        {
+            Proxy = new FixedProxy(new Uri($"https://127.0.0.1:{port}")),
+            ConnectTimeout = TimeSpan.FromMilliseconds(300),
+        }));
+
+        var exception = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync(new Uri("https://target.example/"), CancellationToken))
+            .WaitAsync(TimeSpan.FromSeconds(10), CancellationToken);
+
+        Assert.Equal(HttpRequestError.ConnectionError, exception.HttpRequestError);
+        Assert.IsType<TimeoutException>(exception.InnerException);
+    }
+
+    [Fact]
+    public void UnknownProxySchemesAreRejectedUpFront()
+    {
+        Assert.Throws<NotSupportedException>(() =>
+            new ChameleonHttpMessageHandler(BuiltInProfiles.OkHttp4Android13, new ChameleonOptions { Proxy = new WebProxy("ftp://proxy.example:21") }));
+    }
+
+    private static HttpClient Client(IWebProxy? proxy, IServerCertificateValidator? certificateValidator = null) =>
+        new(new ChameleonHttpMessageHandler(BuiltInProfiles.OkHttp4Android13, new ChameleonOptions { Proxy = proxy, CertificateValidator = certificateValidator }));
+
+    private sealed class RecordingValidator : IServerCertificateValidator
+    {
+        public List<string> Hosts { get; } = [];
+
+        public void Validate(X509Certificate2Collection chain, string targetHost) => Hosts.Add(targetHost);
+    }
 }

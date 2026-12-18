@@ -1,6 +1,9 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
 namespace Chameleon.Net.Tests.Support;
@@ -21,13 +24,16 @@ internal sealed class LoopbackProxy : IAsyncDisposable
     private readonly ConcurrentBag<Task> _connections = [];
     private readonly ProxyKind _kind;
     private readonly NetworkCredential? _required;
+    private readonly X509Certificate2? _certificate;
     private readonly Task _accepting;
 
     /// <param name="requiredCredentials">When set, clients must authenticate with exactly these (SOCKS4: send this user name as user ID).</param>
-    public LoopbackProxy(ProxyKind kind, NetworkCredential? requiredCredentials = null)
+    /// <param name="certificate">When set, clients reach the proxy over TLS (an HTTPS proxy).</param>
+    public LoopbackProxy(ProxyKind kind, NetworkCredential? requiredCredentials = null, X509Certificate2? certificate = null)
     {
         _kind = kind;
         _required = requiredCredentials;
+        _certificate = certificate;
         _listener.Start();
         _accepting = AcceptAsync();
     }
@@ -37,17 +43,20 @@ internal sealed class LoopbackProxy : IAsyncDisposable
     /// <summary>CONNECT: the raw request head. SOCKS5: "methods=0,2 user=u target=host:port". SOCKS4: "userid=u ip=a.b.c.d target=host:port".</summary>
     public ConcurrentQueue<string> Handshakes { get; } = new();
 
+    /// <summary>With a certificate: the ALPN protocol agreed on each connection. The proxy prefers h2 if it is offered.</summary>
+    public ConcurrentQueue<string> NegotiatedProtocols { get; } = new();
+
     /// <summary>SOCKS4: the status sent when the user ID is acceptable; anything but 0x5A refuses the request.</summary>
     public byte Socks4Reply { get; init; } = 0x5A;
 
-    /// <param name="scheme">Defaults to the kind's own: http, socks5 or socks4.</param>
+    /// <param name="scheme">Defaults to the kind's own: http (https with a certificate), socks5 or socks4.</param>
     public Uri Uri(string? userInfo = null, string? scheme = null)
     {
         scheme ??= _kind switch
         {
             ProxyKind.Socks5 => "socks5",
             ProxyKind.Socks4 => "socks4",
-            _ => "http",
+            _ => _certificate is null ? "http" : "https",
         };
         return new($"{scheme}://{(userInfo is null ? string.Empty : userInfo + "@")}127.0.0.1:{Port}");
     }
@@ -86,9 +95,21 @@ internal sealed class LoopbackProxy : IAsyncDisposable
     private async Task ServeAsync(TcpClient client)
     {
         using var _ = client;
-        var stream = client.GetStream();
+        Stream stream = client.GetStream();
         try
         {
+            if (_certificate is not null)
+            {
+                var tls = new SslStream(stream);
+                stream = tls;
+                await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = _certificate,
+                    ApplicationProtocols = [SslApplicationProtocol.Http2, SslApplicationProtocol.Http11],
+                });
+                NegotiatedProtocols.Enqueue(tls.NegotiatedApplicationProtocol.ToString());
+            }
+
             var target = _kind switch
             {
                 ProxyKind.HttpConnect => await ConnectHandshakeAsync(stream),
@@ -104,12 +125,16 @@ internal sealed class LoopbackProxy : IAsyncDisposable
             var relay = upstream.GetStream();
             await Task.WhenAny(stream.CopyToAsync(relay), relay.CopyToAsync(stream));
         }
-        catch (Exception exception) when (exception is IOException or SocketException or ObjectDisposedException)
+        catch (Exception exception) when (exception is IOException or SocketException or ObjectDisposedException or AuthenticationException)
         {
+        }
+        finally
+        {
+            await stream.DisposeAsync();
         }
     }
 
-    private async Task<TcpClient?> ConnectHandshakeAsync(NetworkStream stream)
+    private async Task<TcpClient?> ConnectHandshakeAsync(Stream stream)
     {
         var head = await ReadUntilAsync(stream, "\r\n\r\n");
         Handshakes.Enqueue(head);
@@ -144,7 +169,7 @@ internal sealed class LoopbackProxy : IAsyncDisposable
         return upstream;
     }
 
-    private async Task<TcpClient?> Socks5HandshakeAsync(NetworkStream stream)
+    private async Task<TcpClient?> Socks5HandshakeAsync(Stream stream)
     {
         var greeting = await ReadAsync(stream, 2);
         var methods = await ReadAsync(stream, greeting[1]);
@@ -193,7 +218,7 @@ internal sealed class LoopbackProxy : IAsyncDisposable
         return upstream;
     }
 
-    private async Task<TcpClient?> Socks4HandshakeAsync(NetworkStream stream)
+    private async Task<TcpClient?> Socks4HandshakeAsync(Stream stream)
     {
         // VN, CD, DSTPORT, DSTIP, USERID, NUL; SOCKS4a: DSTIP 0.0.0.x, then the host name and a NUL.
         var head = await ReadAsync(stream, 8);
