@@ -35,7 +35,7 @@ reproduces a real client's fingerprint on every one of them.
 
 A request goes through four layers. Each one is driven by the profile:
 
-1. **Transport**: a TCP connection, possibly through an HTTP (CONNECT), SOCKS4 or SOCKS5 proxy. The proxy doesn't
+1. **Transport**: a TCP connection, possibly through an HTTP(S) (CONNECT), SOCKS4 or SOCKS5 proxy. The proxy doesn't
    change what the target sees.
 2. **TLS**, by [BouncyCastle](https://www.bouncycastle.org/) rather than the OS:
    - The profile supplies the content (cipher suites, groups, signature algorithms, ALPN...). BouncyCastle runs the
@@ -149,9 +149,12 @@ var connector = new ChameleonWebSocketConnector(options);
 
 - **`ProfileSelector`**: `FixedProfileSelector`, `RoundRobinProfileSelector`, `RandomProfileSelector` (optionally
   weighted with `WeightedProfile`). Chosen per new connection.
-- **`Proxy`**: `http://` proxies (CONNECT for https and wss, absolute-form requests for plain http, like OkHttp) and
-  `socks5://` proxies, with credentials from the URI or `IWebProxy.Credentials`. Also `socks4://userid@host:1080` and
-  `socks4a://`:
+- **`Proxy`**: `http://` and `https://` proxies (CONNECT for https and wss, absolute-form requests for plain http, like
+  OkHttp), `socks5://`, `socks4://userid@host:1080` and `socks4a://` proxies, with credentials from the URI or
+  `IWebProxy.Credentials`:
+  - `https://` means TLS to the proxy itself. That connection uses the profile's ClientHello (offering only HTTP/1.1),
+    and `CertificateValidator` checks the proxy's certificate too. Many proxies sold as "HTTPS" only tunnel https and
+    speak plain HTTP themselves: use `http://` for those.
   - SOCKS4 reaches IPv4 addresses only and takes a user ID but no password; a password in the URI is rejected.
   - Plain `socks4://` looks host names up with your own DNS, which reveals them locally and can return different
     addresses than the proxy's location would. `socks4a://` (or `socks5://`) lets the proxy resolve them.

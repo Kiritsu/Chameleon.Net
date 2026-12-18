@@ -231,7 +231,7 @@ internal sealed class ConnectionPool : IDisposable
         timeout.CancelAfter(_connectTimeout);
 
         var target = new UriBuilder(origin.Scheme, origin.Host, origin.Port).Uri;
-        var forwardProxy = secure || http2PriorKnowledge ? null : _routing.ForwardProxyFor(target);
+        var forwardProxy = secure || http2PriorKnowledge ? null : _routing.ForwardProxyFor(target, profile);
         var transport = _routing.For(target, profile);
         Stream? stream = null;
         try

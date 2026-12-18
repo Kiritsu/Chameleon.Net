@@ -69,7 +69,7 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
         };
 
         _logger = options.LoggerFactory?.CreateLogger(Log.Category) ?? NullLogger.Instance;
-        _pool = new ConnectionPool(profileSelector, tls, new ProxyRouting(new TcpTransport(), options.Proxy), options.ConnectTimeout, _logger);
+        _pool = new ConnectionPool(profileSelector, tls, new ProxyRouting(new TcpTransport(), options.Proxy, tls), options.ConnectTimeout, _logger);
         _allowAutoRedirect = options.AllowAutoRedirect;
         _maxAutomaticRedirections = options.MaxAutomaticRedirections;
         _cookies = options.Cookies;

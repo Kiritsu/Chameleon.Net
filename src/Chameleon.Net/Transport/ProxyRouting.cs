@@ -1,12 +1,14 @@
 using System.Net;
 using Chameleon.Net.Profiles;
+using Chameleon.Net.Tls;
 
 namespace Chameleon.Net.Transport;
 
 /// <summary>Maps each target to a transport from an <see cref="IWebProxy"/>: direct, an HTTP CONNECT tunnel, SOCKS4(a) or SOCKS5.
+/// An <c>https</c> proxy is an HTTP proxy spoken to over TLS (see <see cref="TlsTransport"/>).
 /// Plain-http targets behind an HTTP proxy are not tunnelled: like OkHttp, the client talks to the proxy and sends absolute-form requests
 /// (see <see cref="ForwardProxyFor"/>).</summary>
-internal sealed class ProxyRouting(ITransport direct, IWebProxy? proxy)
+internal sealed class ProxyRouting(ITransport direct, IWebProxy? proxy, ITlsConnectionFactory tlsConnectionFactory)
 {
     /// <summary><see cref="Uri"/> knows no default port for the socks schemes and reports -1.</summary>
     private const int DefaultSocksPort = 1080;
@@ -23,7 +25,7 @@ internal sealed class ProxyRouting(ITransport direct, IWebProxy? proxy)
         var endpoint = new DnsEndPoint(proxyUri.IdnHost, proxyUri.Port == -1 ? DefaultSocksPort : proxyUri.Port);
         return proxyUri.Scheme.ToLowerInvariant() switch
         {
-            "http" => new HttpConnectTransport(direct, endpoint, Credentials(proxyUri),
+            "http" or "https" => new HttpConnectTransport(ToHttpProxy(proxyUri, profile), endpoint, Credentials(proxyUri),
                 profile.Headers.DefaultHeaders.FirstOrDefault(static h => string.Equals(h.Key, "User-Agent", StringComparison.OrdinalIgnoreCase)).Value),
             "socks4" => new Socks4Transport(direct, endpoint, Credentials(proxyUri)?.UserName),
             "socks4a" => new Socks4Transport(direct, endpoint, Credentials(proxyUri)?.UserName, proxyResolvesHostNames: true),
@@ -34,11 +36,11 @@ internal sealed class ProxyRouting(ITransport direct, IWebProxy? proxy)
 
     /// <summary>For an <c>http://</c> target behind an HTTP proxy: where to connect and the preemptive Proxy-Authorization, if any.
     /// Null when the request should go direct or through a tunnel.</summary>
-    public ForwardProxy? ForwardProxyFor(Uri target)
+    public ForwardProxy? ForwardProxyFor(Uri target, ClientProfile profile)
     {
         if (!string.Equals(target.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
             || proxy is null || proxy.IsBypassed(target) || proxy.GetProxy(target) is not { } proxyUri || proxyUri == target
-            || !string.Equals(proxyUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+            || proxyUri.Scheme.ToLowerInvariant() is not ("http" or "https"))
         {
             return null;
         }
@@ -47,7 +49,7 @@ internal sealed class ProxyRouting(ITransport direct, IWebProxy? proxy)
         var authorization = credentials is null
             ? null
             : "Basic " + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes($"{credentials.UserName}:{credentials.Password}"));
-        return new ForwardProxy(direct, new DnsEndPoint(proxyUri.IdnHost, proxyUri.Port), authorization);
+        return new ForwardProxy(ToHttpProxy(proxyUri, profile), new DnsEndPoint(proxyUri.IdnHost, proxyUri.Port), authorization);
     }
 
     public static void Validate(IWebProxy? proxy)
@@ -64,7 +66,7 @@ internal sealed class ProxyRouting(ITransport direct, IWebProxy? proxy)
     {
         switch (proxyUri.Scheme.ToLowerInvariant())
         {
-            case "http" or "socks5" or "socks5h":
+            case "http" or "https" or "socks5" or "socks5h":
                 return;
             case "socks4" or "socks4a":
                 if (proxyUri.UserInfo.Split(':', 2) is [_, { Length: > 0 }])
@@ -80,7 +82,12 @@ internal sealed class ProxyRouting(ITransport direct, IWebProxy? proxy)
     }
 
     private static NotSupportedException Unsupported(Uri proxyUri) =>
-        new($"Proxy scheme '{proxyUri.Scheme}' is not supported; use http, socks4, socks4a or socks5.");
+        new($"Proxy scheme '{proxyUri.Scheme}' is not supported; use http, https, socks4, socks4a or socks5.");
+
+    private ITransport ToHttpProxy(Uri proxyUri, ClientProfile profile) =>
+        string.Equals(proxyUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+            ? new TlsTransport(direct, tlsConnectionFactory, profile.Tls)
+            : direct;
 
     private NetworkCredential? Credentials(Uri proxyUri)
     {

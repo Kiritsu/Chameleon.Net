@@ -50,7 +50,7 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
             ResumeSessions = options.TlsSessionResumption,
             SessionCache = options.TlsSessionCache ?? new TlsSessionCache(),
         };
-        _routing = new ProxyRouting(new TcpTransport(), options.Proxy);
+        _routing = new ProxyRouting(new TcpTransport(), options.Proxy, _tlsConnectionFactory);
         _connectTimeout = options.ConnectTimeout;
         _cookies = options.Cookies;
         _logger = options.LoggerFactory?.CreateLogger(Log.Category) ?? NullLogger.Instance;
@@ -62,7 +62,7 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
         ArgumentNullException.ThrowIfNull(transport);
 
         _tlsConnectionFactory = tlsConnectionFactory;
-        _routing = new ProxyRouting(transport, null);
+        _routing = new ProxyRouting(transport, null, tlsConnectionFactory);
         _connectTimeout = Timeout.InfiniteTimeSpan;
     }
 
@@ -82,7 +82,7 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
             : null;
         var key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16));
         // ws:// behind an HTTP proxy goes to the proxy in absolute form, as OkHttp sends any plain-http request.
-        var forwardProxy = _routing.ForwardProxyFor(httpUri);
+        var forwardProxy = _routing.ForwardProxyFor(httpUri, profile);
         var requestHead = BuildRequestHead(uri, profile, options, key, cookieHeader, forwardProxy is null ? null : httpUri, forwardProxy?.Authorization);
 
         var (connected, resumed) = await OpenStreamAsync(uri, httpUri, profile, forwardProxy, cancellationToken).ConfigureAwait(false);
