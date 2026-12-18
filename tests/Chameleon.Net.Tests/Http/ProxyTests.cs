@@ -292,6 +292,45 @@ public sealed class ProxyTests
         Assert.Contains("Proxy-Authorization: Basic dXNlcjpwQHNz", lines);
     }
 
+    /// <summary>Many proxies hang up without a TLS close_notify (so does <see cref="LoopbackProxy"/>). The hop behind the proxy is plain http
+    /// and couldn't reveal a truncated body anyway, so that ends a body without a length, as it does through an http proxy.</summary>
+    [Fact]
+    public async Task HttpsProxyMayEndACloseDelimitedBodyWithoutCloseNotify()
+    {
+        using var certificate = TestCertificates.SelfSigned();
+        await using var target = new LoopbackHttpServer(static _ => Reply.Raw("HTTP/1.1 200 OK\r\n\r\nwhole body", close: true));
+        await using var proxy = new LoopbackProxy(ProxyKind.HttpConnect, certificate: certificate);
+        using var client = Client(new FixedProxy(proxy.Uri()), new TrustAnyCertificate());
+
+        Assert.Equal("whole body", await client.GetStringAsync(target.Url("/"), CancellationToken));
+    }
+
+    /// <summary>A known length still exposes a truncated body.</summary>
+    [Fact]
+    public async Task HttpsProxyCuttingABodyWithALengthShortIsAnError()
+    {
+        using var certificate = TestCertificates.SelfSigned();
+        await using var target = new LoopbackHttpServer(static _ => Reply.Raw("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial", close: true));
+        await using var proxy = new LoopbackProxy(ProxyKind.HttpConnect, certificate: certificate);
+        using var client = Client(new FixedProxy(proxy.Uri()), new TrustAnyCertificate());
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync(target.Url("/"), CancellationToken));
+    }
+
+    /// <summary>With an https target, a missing close_notify may mean someone cut the body short, whether or not there is a proxy on the way.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HttpsTargetsMustEndACloseDelimitedBodyWithCloseNotify(bool throughProxy)
+    {
+        using var certificate = TestCertificates.SelfSigned();
+        await using var target = new LoopbackHttpServer(static _ => Reply.Raw("HTTP/1.1 200 OK\r\n\r\nmaybe truncated", close: true), certificate);
+        await using var proxy = new LoopbackProxy(ProxyKind.HttpConnect, certificate: certificate);
+        using var client = Client(throughProxy ? new FixedProxy(proxy.Uri()) : null, new TrustAnyCertificate());
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync(target.Url("/"), CancellationToken));
+    }
+
     [Fact]
     public async Task HttpsProxyRejectingTheCredentialsIsAProxyTunnelError()
     {
@@ -349,7 +388,7 @@ public sealed class ProxyTests
             new ChameleonHttpMessageHandler(BuiltInProfiles.OkHttp4Android13, new ChameleonOptions { Proxy = new WebProxy("ftp://proxy.example:21") }));
     }
 
-    private static HttpClient Client(IWebProxy proxy, IServerCertificateValidator? certificateValidator = null) =>
+    private static HttpClient Client(IWebProxy? proxy, IServerCertificateValidator? certificateValidator = null) =>
         new(new ChameleonHttpMessageHandler(BuiltInProfiles.OkHttp4Android13, new ChameleonOptions { Proxy = proxy, CertificateValidator = certificateValidator }));
 
     private sealed class RecordingValidator : IServerCertificateValidator

@@ -193,7 +193,7 @@ internal sealed class Http1Connection : IHttpConnection
             // RFC 9112 §6.3: Transfer-Encoding wins over Content-Length; a non-chunked final coding means close-delimited.
             return string.Equals(transferCodings[^1], "chunked", StringComparison.OrdinalIgnoreCase)
                 ? new ChunkedBodyStream(this, _stream)
-                : new CloseDelimitedBodyStream(this, _stream);
+                : new CloseDelimitedBodyStream(this, _stream, closeNotifyOptional: _forwardProxy is not null);
         }
 
         var lengths = head.GetValues("Content-Length")
@@ -202,7 +202,7 @@ internal sealed class Http1Connection : IHttpConnection
             .ToList();
         if (lengths.Count == 0)
         {
-            return new CloseDelimitedBodyStream(this, _stream);
+            return new CloseDelimitedBodyStream(this, _stream, closeNotifyOptional: _forwardProxy is not null);
         }
 
         if (lengths.Count > 1 || !long.TryParse(lengths[0], NumberStyles.None, CultureInfo.InvariantCulture, out var length))
