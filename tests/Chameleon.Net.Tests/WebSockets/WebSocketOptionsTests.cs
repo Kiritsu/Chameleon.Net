@@ -43,6 +43,20 @@ public sealed class WebSocketOptionsTests
     }
 
     [Fact]
+    public async Task ConnectsThroughASocks4Proxy()
+    {
+        await using var server = new LoopbackWebSocketServer();
+        await using var proxy = new LoopbackProxy(ProxyKind.Socks4);
+        var connector = new ChameleonWebSocketConnector(new ChameleonOptions { Proxy = new FixedProxy(proxy.Uri("alice")) });
+
+        using var webSocket = await connector.ConnectAsync(server.Uri, Profile, cancellationToken: CancellationToken);
+        await webSocket.SendTextAsync("socks4", CancellationToken);
+
+        Assert.Equal("socks4", await webSocket.ReceiveTextAsync(CancellationToken));
+        Assert.Equal($"userid=alice ip=127.0.0.1 target=127.0.0.1:{server.Port}", Assert.Single(proxy.Handshakes));
+    }
+
+    [Fact]
     public async Task CookiesAreSentInProfilePositionAndStoredFromTheUpgrade()
     {
         await using var server = new LoopbackWebSocketServer(upgradeHeaders: ["Set-Cookie: session=new; Path=/"]);
