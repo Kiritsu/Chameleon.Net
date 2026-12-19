@@ -1,24 +1,30 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
 namespace Chameleon.Net.Tests.Support;
 
-/// <summary>Plain-TCP HTTP/1.1 server: records each raw request (and which connection carried it) and answers with scripted bytes.</summary>
+/// <summary>HTTP/1.1 server on plain TCP, or on TLS when given a certificate: records each raw request (and which connection carried it) and answers with scripted bytes.</summary>
 internal sealed class LoopbackHttpServer : IAsyncDisposable
 {
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly ConcurrentQueue<ServerRequest> _requests = new();
     private readonly ConcurrentBag<Task> _connections = [];
     private readonly Func<ServerRequest, Reply> _respond;
+    private readonly X509Certificate2? _certificate;
     private readonly Task _accepting;
     private int _clientClosed;
 
-    public LoopbackHttpServer(Func<ServerRequest, Reply> respond)
+    /// <param name="certificate">When set, TLS with this certificate. Connections close without close_notify.</param>
+    public LoopbackHttpServer(Func<ServerRequest, Reply> respond, X509Certificate2? certificate = null)
     {
         _respond = respond;
+        _certificate = certificate;
         _listener.Start();
         _accepting = AcceptAsync();
     }
@@ -30,7 +36,7 @@ internal sealed class LoopbackHttpServer : IAsyncDisposable
     /// <summary>Connections the client closed (cleanly, between requests).</summary>
     public int ClientClosedConnections => Volatile.Read(ref _clientClosed);
 
-    public Uri Url(string pathAndQuery) => new($"http://127.0.0.1:{Port}{pathAndQuery}");
+    public Uri Url(string pathAndQuery) => new($"{(_certificate is null ? "http" : "https")}://127.0.0.1:{Port}{pathAndQuery}");
 
     public async ValueTask DisposeAsync()
     {
@@ -67,9 +73,16 @@ internal sealed class LoopbackHttpServer : IAsyncDisposable
     private async Task ServeAsync(TcpClient client, int connection)
     {
         using var _ = client;
-        var stream = client.GetStream();
+        Stream stream = client.GetStream();
         try
         {
+            if (_certificate is not null)
+            {
+                var tls = new SslStream(stream);
+                stream = tls;
+                await tls.AuthenticateAsServerAsync(_certificate);
+            }
+
             while (await ReadUntilAsync(stream, "\r\n\r\n") is { } head)
             {
                 var request = new ServerRequest(connection, head, await ReadBodyAsync(stream, head));
@@ -90,9 +103,13 @@ internal sealed class LoopbackHttpServer : IAsyncDisposable
 
             Interlocked.Increment(ref _clientClosed);
         }
-        catch (IOException)
+        catch (Exception exception) when (exception is IOException or AuthenticationException)
         {
             Interlocked.Increment(ref _clientClosed);
+        }
+        finally
+        {
+            await stream.DisposeAsync();
         }
     }
 

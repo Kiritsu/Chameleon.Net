@@ -6,6 +6,7 @@ using System.Net.WebSockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Chameleon.Net.Fingerprints;
 using Chameleon.Net.Http.Http2.Hpack;
 using Chameleon.Net.Inspector.Analysis;
@@ -271,8 +272,8 @@ internal sealed class InspectorServer : IAsyncDisposable
     /// <summary>The clients seen so far, each with what's needed to export its profile.</summary>
     public IReadOnlyList<ClientSnapshot> Clients => _clients.Snapshot();
 
-    /// <summary>Routes: <c>/profiles</c> lists clients, <c>/profile</c> exports the caller's profile and <c>/profile/{id}</c> another
-    /// client's, <c>/capture</c> walks a browser through the requests an export needs. Everything else answers with its report.</summary>
+    /// <summary>Routes: <c>/profiles</c> lists clients, <c>/profile</c> exports the caller's profile, <c>/profile/{id}</c> another
+    /// client's and <c>/profile/all</c> everything seen as one client's, <c>/capture</c> walks a browser through the requests an export needs. Everything else answers with its report.</summary>
     private Func<RequestCapture, InspectorResponse> Responder(ConnectionCapture connection) => request =>
     {
         var path = request.Path.Split('?')[0];
@@ -299,6 +300,7 @@ internal sealed class InspectorServer : IAsyncDisposable
         {
             var client = path == "/profile"
                 ? _clients.Find(connection.Remote.Address, request.Header("user-agent"))
+                : path == "/profile/all" ? _clients.Merged()
                 : int.TryParse(path["/profile/".Length..], out var id) ? _clients.Find(id) : null;
             return client is null
                 ? Text(404, "No such client yet. /profiles lists the clients seen.")
@@ -322,8 +324,7 @@ internal sealed class InspectorServer : IAsyncDisposable
         }
 
         // A body large enough to make the client acknowledge it: its WINDOW_UPDATEs show its flow control.
-        if (!request.WebSocket && path.StartsWith("/capture/bytes/", StringComparison.Ordinal)
-            && int.TryParse(path["/capture/bytes/".Length..], CultureInfo.InvariantCulture, out var size) && size is >= 0 and <= MaxCaptureBytes)
+        if (!request.WebSocket && CaptureBytesRequested(path) is { } size)
         {
             return new InspectorResponse(200, "application/octet-stream", CaptureBytes.Value.AsMemory(0, size));
         }
@@ -331,12 +332,19 @@ internal sealed class InspectorServer : IAsyncDisposable
         return new InspectorResponse(200, "application/json; charset=utf-8", JsonSerializer.SerializeToUtf8Bytes(report, ReportJson.Options));
     };
 
+    /// <summary>The size of the body a <c>/capture/bytes/{n}</c> path asks for, or null for any other path.</summary>
+    public static int? CaptureBytesRequested(string path) =>
+        path.StartsWith("/capture/bytes/", StringComparison.Ordinal)
+            && int.TryParse(path["/capture/bytes/".Length..], CultureInfo.InvariantCulture, out var size) && size is >= 0 and <= MaxCaptureBytes
+            ? size
+            : null;
+
     private InspectorResponse Export(ClientSnapshot client)
     {
         ExportedProfile export;
         try
         {
-            export = ProfileExporter.Export(client, _export.Client);
+            export = ProfileExporter.Export(client, _export);
         }
         catch (InvalidOperationException exception)
         {
@@ -394,20 +402,23 @@ internal sealed class InspectorServer : IAsyncDisposable
 /// <param name="Directory">Where every export is also saved, for automation (eng/profile-capture).</param>
 /// <param name="BuiltIn">Write exports as members of Chameleon.Net's <c>BuiltInProfiles</c>, with a "latest" alias.</param>
 /// <param name="Client">Product name to use instead of the User-Agent's (Brave sends Chrome's).</param>
+/// <param name="Platform">Platform to use instead of the User-Agent's, for tools, whose User-Agent names none.</param>
+/// <param name="Version">Version to use instead of the User-Agent's major one ("8.24"), for tools, whose minor versions matter or which send none.</param>
 /// <param name="Label">Provenance for the built-in profile's documentation, e.g. "Google Chrome 153.0.7012.4 on GitHub Actions windows-2025".</param>
-internal sealed record ExportSettings(string? Directory = null, bool BuiltIn = false, string? Client = null, string? Label = null);
+internal sealed record ExportSettings(string? Directory = null, bool BuiltIn = false, string? Client = null, string? Label = null,
+    Profiles.ClientPlatform? Platform = null, string? Version = null);
 
-/// <summary>Saved next to each export, for the pull request that proposes it.</summary>
+/// <summary>Saved next to each export, for the pull request that proposes it. Tools may have no User-Agent, or no HTTP/2: written as null.</summary>
 internal sealed record ExportMetadata(
     string Name,
     string Property,
     string Alias,
     string? Label,
-    string? UserAgent,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? UserAgent,
     string Ja4,
     string Ja3Hash,
     bool ExtensionShuffle,
-    string? Akamai,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Akamai,
     Verdict Verdict,
     IReadOnlyList<Finding> Findings,
     IReadOnlyList<string> Notes);

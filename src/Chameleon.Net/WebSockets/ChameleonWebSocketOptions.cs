@@ -1,3 +1,5 @@
+using System.Net;
+
 namespace Chameleon.Net.WebSockets;
 
 public sealed class ChameleonWebSocketOptions
@@ -8,6 +10,10 @@ public sealed class ChameleonWebSocketOptions
 
     /// <summary>Offered in <c>Sec-WebSocket-Protocol</c>; the server may pick one.</summary>
     public IList<string> SubProtocols { get; } = [];
+
+    /// <summary>The proxy for this connection, instead of <see cref="ChameleonOptions.Proxy"/>, with the same schemes and credentials.
+    /// A <c>new WebProxy()</c> without an address connects directly.</summary>
+    public IWebProxy? Proxy { get; set; }
 
     /// <summary>Zero (disabled) by default: OkHttp and browsers send no keep-alive frames unless configured to, and unsolicited ones are observable.</summary>
     public TimeSpan KeepAliveInterval { get; set; } = TimeSpan.Zero;

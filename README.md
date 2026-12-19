@@ -35,8 +35,8 @@ reproduces a real client's fingerprint on every one of them.
 
 A request goes through four layers. Each one is driven by the profile:
 
-1. **Transport**: a TCP connection, possibly through an HTTP (CONNECT) or SOCKS5 proxy. The proxy doesn't change what
-   the target sees.
+1. **Transport**: a TCP connection, possibly through an HTTP(S) (CONNECT), SOCKS4 or SOCKS5 proxy. The proxy doesn't
+   change what the target sees.
 2. **TLS**, by [BouncyCastle](https://www.bouncycastle.org/) rather than the OS:
    - The profile supplies the content (cipher suites, groups, signature algorithms, ALPN...). BouncyCastle runs the
      handshake and owns the key schedule.
@@ -149,13 +149,41 @@ var connector = new ChameleonWebSocketConnector(options);
 
 - **`ProfileSelector`**: `FixedProfileSelector`, `RoundRobinProfileSelector`, `RandomProfileSelector` (optionally
   weighted with `WeightedProfile`). Chosen per new connection.
-- **`Proxy`**: `http://` proxies (CONNECT for https and wss, absolute-form requests for plain http, like OkHttp) and
-  `socks5://` proxies, with credentials from the URI or `IWebProxy.Credentials`.
+- **`Proxy`**: `http://` and `https://` proxies (CONNECT for https and wss, absolute-form requests for plain http, like
+  OkHttp), `socks5://`, `socks4://userid@host:1080` and `socks4a://` proxies, with credentials from the URI or
+  `IWebProxy.Credentials`:
+  - `https://` means TLS to the proxy itself. That connection uses the profile's ClientHello (offering only HTTP/1.1),
+    and `CertificateValidator` checks the proxy's certificate too. Many proxies sold as "HTTPS" only tunnel https and
+    speak plain HTTP themselves: use `http://` for those.
+  - SOCKS4 reaches IPv4 addresses only and takes a user ID but no password; a password in the URI is rejected.
+  - Plain `socks4://` looks host names up with your own DNS, which reveals them locally and can return different
+    addresses than the proxy's location would. `socks4a://` (or `socks5://`) lets the proxy resolve them.
+  - SOCKS URIs without a port use 1080.
+  - It can change from one request to the next, see [below](#a-proxy-per-request).
 - **`Cookies`**: a `CookieContainer`, sent at the profile's position and filled from `Set-Cookie`.
 - **`TlsSessionResumption`** (on by default) and **`TlsSessionCache`**: give the handler and the WebSocket connector
   the same cache and the WebSocket connection resumes the TLS session of earlier requests, as one OkHttpClient does.
 - **`CertificateValidator`**: defaults to the OS trust store.
 - **`ConnectTimeout`**, **`AllowAutoRedirect`**, **`MaxAutomaticRedirections`**, **`LoggerFactory`**.
+
+### A proxy per request
+
+One client can send each request, or WebSocket, through its own proxy instead of the one in the options:
+
+```csharp
+using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.example.com/");
+request.Options.Set(ChameleonRequestOptions.Proxy, new WebProxy("http://session-42:pass@proxy.example:8080"));
+using var response = await client.SendAsync(request);
+
+using var socket = await connector.ConnectAsync(uri, profile, new ChameleonWebSocketOptions { Proxy = new WebProxy("socks5://proxy.example") });
+```
+
+- `new WebProxy()`, without an address, goes direct. Redirects stay on the request's proxy.
+- `ChameleonOptions.Proxy` is asked once per request, so an `IWebProxy` that rotates works too.
+- Connections and TLS sessions are reused only through the same proxy with the same credentials: a connection or a
+  resumed session never ties two exit addresses together. Cookies do, if both use the same `CookieContainer`, and the
+  profile is still chosen per connection by `ProfileSelector`.
+- The pool keeps five idle connections in total, as OkHttp does, not five per proxy.
 
 ### IHttpClientFactory and dependency injection
 
@@ -177,8 +205,8 @@ services.AddChameleonWebSocketConnector(); // ChameleonWebSocketConnector and IW
 
 - Logging goes to the container's `ILoggerFactory`.
 - Every client and the WebSocket connector share one `TlsSessionCache`, so a WebSocket resumes the TLS session of earlier
-  requests to the same host, like one OkHttpClient used for both. Tickets are still kept apart per profile and per
-  certificate validator.
+  requests to the same host, like one OkHttpClient used for both. Tickets are still kept apart per profile, per proxy
+  and per certificate validator.
 - `UseChameleon` sets the handler lifetime to infinite. The handler closes idle connections itself (OkHttp's pool
   rules), and IHttpClientFactory's default two-minute rotation would throw away its connections, TLS sessions and
   cookies, which the real clients keep. Call `SetHandlerLifetime` afterwards to change it.
@@ -227,9 +255,10 @@ requests an export needs:
 - a navigation and a `fetch()` over plain HTTP/1.1, for header casing and the headers sent only over HTTP/2.
 
 It ends on the exported profile, ready to copy or download. For other clients, such as an app on a phone, `/profiles`
-lists every client seen (address and `User-Agent`), and `/profile/{id}` exports one of them. What a client didn't show is
-listed in comments at the top of the file, for example no WebSocket or only one TLS connection (so Chrome's shuffle
-can't be detected). Review those before using the profile.
+lists every client seen (address and `User-Agent`), and `/profile/{id}` exports one of them. `/profile/all` exports
+everything seen as one client, for tools that change or omit their `User-Agent`. What a client didn't show is listed in
+comments at the top of the file, for example no WebSocket or only one TLS connection (so Chrome's shuffle can't be
+detected). Review those before using the profile.
 
 The tests run every built-in profile through the inspector over loopback, for HTTP/2, HTTP/1.1 and WebSockets. They
 also export each one, compile the export, and check that it produces the same fingerprints as the original.
@@ -242,10 +271,15 @@ scripted headless browser), turning the capture into a profile, and verifying it
 ### Automated profile updates
 
 The `Profiles` workflow (`.github/workflows/profiles.yml`) runs every Monday:
-1. It installs the latest Chrome, Edge, Firefox, Brave and Opera on GitHub's Windows, macOS and Linux runners, and Safari
-   on macOS.
-2. It opens each one at the inspector's `/capture` page (`eng/profile-capture/Capture.ps1`). Browsers run with a visible
-   window, under a virtual display on Linux, because headless browsers identify themselves.
+1. It captures browsers: the latest Chrome, Edge, Firefox, Brave and Opera on GitHub's Windows, macOS and Linux runners,
+   and Safari on macOS. Each one opens the inspector's `/capture` page (`eng/profile-capture/Capture.ps1`). Browsers run
+   with a visible window, under a virtual display on Linux, because headless browsers identify themselves.
+2. It captures HTTP tools, by having each one send the same kinds of requests (`eng/profile-capture/CaptureTool.ps1`):
+   - curl and .NET's `HttpClient` on all three systems, because they use the system's TLS library;
+   - wget, Node.js (`fetch` and `https`), Python (requests, httpx and aiohttp) and Go's `net/http` on Linux only.
+
+   curl and wget are the versions the runner comes with. Libraries are captured with their default settings, which
+   leave HTTP/2 off in `HttpClient` and httpx.
 3. Every version that isn't built in yet goes into one rolling pull request, on the `profiles/pending` branch
    (`eng/profile-capture/Propose.ps1`). Each profile is one commit that adds it and points its "latest" alias at it,
    after the offline tests have put it through the inspector end to end; a profile that fails them is left out and
@@ -253,7 +287,7 @@ The `Profiles` workflow (`.github/workflows/profiles.yml`) runs every Monday:
 4. The pull request description has a section per profile: the fingerprints, the inspector's findings, what the
    capture couldn't observe, and the changes from the previous version. Nothing is merged without a review.
 
-It can also be started by hand from the Actions tab, for a subset of captures (`only: chrome:windows,firefox:linux`).
+It can also be started by hand from the Actions tab, for a subset of captures (`only: chrome:windows,curl:linux`).
 
 Setup:
 - Allow GitHub Actions to create pull requests (Settings → Actions → General → Workflow permissions).
@@ -262,7 +296,8 @@ Setup:
   either way.
 
 Locally, `./eng/profile-capture/Capture.ps1 -Browser edge -SkipInstall -NoTrust` captures the installed Edge without
-changing the machine.
+changing the machine. `./eng/profile-capture/CaptureTool.ps1 -Tool curl` does the same for a tool; the others are
+`wget`, `dotnet`, `node-fetch`, `node-https`, `python-requests`, `python-httpx`, `python-aiohttp` and `go`.
 
 ## Limitations
 

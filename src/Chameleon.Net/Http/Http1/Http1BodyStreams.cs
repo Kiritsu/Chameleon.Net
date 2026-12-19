@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Org.BouncyCastle.Tls;
 
 namespace Chameleon.Net.Http.Http1;
 
@@ -160,11 +161,23 @@ internal sealed class ChunkedBodyStream(Http1Connection connection, HttpReadStre
 }
 
 /// <summary>No Content-Length and not chunked: the body ends when the server closes, so the connection is never reused.</summary>
-internal sealed class CloseDelimitedBodyStream(Http1Connection connection, HttpReadStream source) : Http1BodyStream(connection, source)
+/// <param name="closeNotifyOptional">Accept a TLS connection that closes without close_notify as the end of the body, instead of failing
+/// because the body may have been cut short. For plain-http responses relayed by an HTTPS proxy: many proxies just hang up, and the hop
+/// behind the proxy couldn't reveal a truncated body anyway.</param>
+internal sealed class CloseDelimitedBodyStream(Http1Connection connection, HttpReadStream source, bool closeNotifyOptional) : Http1BodyStream(connection, source)
 {
     protected override async ValueTask<int> ReadBodyAsync(Memory<byte> buffer, CancellationToken cancellationToken)
     {
-        var read = await Source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        int read;
+        try
+        {
+            read = await Source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TlsNoCloseNotifyException) when (closeNotifyOptional)
+        {
+            read = 0;
+        }
+
         if (read == 0)
         {
             Complete(reusable: false);

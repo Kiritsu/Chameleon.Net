@@ -19,6 +19,9 @@ internal sealed class Http2Connection : IHttpConnection
 
     private static readonly PseudoHeader[] AllPseudoHeaders = [PseudoHeader.Method, PseudoHeader.Authority, PseudoHeader.Scheme, PseudoHeader.Path];
 
+    /// <summary>The buffer of Go's <c>io.Copy</c>, the most a Go program usually reads at once.</summary>
+    private const int GoReadSize = 32 * 1024;
+
     /// <summary>Chromium's <c>kDefaultTimeToBufferSmallWindowUpdates</c>.</summary>
     private static readonly TimeSpan SmallWindowUpdateDelay = TimeSpan.FromSeconds(5);
 
@@ -35,7 +38,7 @@ internal sealed class Http2Connection : IHttpConnection
     private readonly int _localMaxFrameSize;
     private readonly int _windowUpdateThreshold;
     private readonly int _connectionUpdateThreshold;
-    private readonly bool _chromiumFlowControl;
+    private readonly Http2FlowControl _flowControl;
     private readonly long _connectionReceiveWindow;
     private readonly ILogger _logger;
 
@@ -62,29 +65,25 @@ internal sealed class Http2Connection : IHttpConnection
     private bool _headerBlockEndStream;
     private int _pushPromisedStreamId;
 
-    private Http2Connection(Origin origin, ClientProfile profile, Stream stream, ILogger logger)
+    private Http2Connection(Route route, ClientProfile profile, Stream stream, ILogger logger)
     {
-        Origin = origin;
+        Route = route;
         Profile = profile;
         _stream = stream;
         _logger = logger;
         _reader = new Http2FrameReader(stream);
 
         var settings = profile.Http2.Preface.OfType<Http2SettingsFrame>().FirstOrDefault()?.Settings ?? [];
-        var localInitialWindow = (int)Math.Min(LocalSetting(settings, Http2SettingId.InitialWindowSize, Http2Frame.DefaultWindowSize), int.MaxValue);
         _localMaxFrameSize = (int)Math.Clamp(LocalSetting(settings, Http2SettingId.MaxFrameSize, Http2Frame.DefaultMaxFrameSize),
             Http2Frame.DefaultMaxFrameSize, Http2Frame.MaxAllowedFrameSize);
         _decoder = new HpackDecoder((int)Math.Min(LocalSetting(settings, Http2SettingId.HeaderTableSize, Http2Frame.DefaultHeaderTableSize), int.MaxValue));
         _encoder = new HpackEncoder(profile.Http2.Hpack?.Indexing ?? HpackIndexing.OkHttp);
 
-        // Consumed bytes are acknowledged once half the window is used: per stream, half the initial window; per connection, half that
-        // too (OkHttp) or half the connection window (Chromium).
-        _chromiumFlowControl = profile.Http2.FlowControl == Http2FlowControl.Chromium;
+        _flowControl = profile.Http2.FlowControl ?? Http2FlowControl.OkHttp;
         _connectionReceiveWindow = profile.Http2.ConnectionWindow;
-        _windowUpdateThreshold = Math.Max(1, localInitialWindow / 2);
-        _connectionUpdateThreshold = _chromiumFlowControl
-            ? (int)Math.Clamp(_connectionReceiveWindow / 2, 1, int.MaxValue)
-            : _windowUpdateThreshold;
+        var (streamThreshold, connectionThreshold) = profile.Http2.AcknowledgementThresholds(_flowControl);
+        _windowUpdateThreshold = (int)Math.Clamp(streamThreshold, 1, int.MaxValue);
+        _connectionUpdateThreshold = (int)Math.Clamp(connectionThreshold, 1, int.MaxValue);
 
         // Streams named by preface PRIORITY frames (Firefox uses 3..13 as grouping nodes) are not available for requests.
         var highestPriorityStream = profile.Http2.Preface.OfType<Http2PriorityFrame>().Select(static frame => (int)frame.StreamId).DefaultIfEmpty(-1).Max();
@@ -92,7 +91,9 @@ internal sealed class Http2Connection : IHttpConnection
         _nextStreamId = Math.Max(afterPriorityFrames, (int)(profile.Http2.FirstStreamId | 1));
     }
 
-    public Origin Origin { get; }
+    public Route Route { get; }
+
+    public Origin Origin => Route.Origin;
 
     public ClientProfile Profile { get; }
 
@@ -128,9 +129,9 @@ internal sealed class Http2Connection : IHttpConnection
         }
     }
 
-    public static async Task<Http2Connection> OpenAsync(Origin origin, ClientProfile profile, Stream stream, ILogger logger, CancellationToken cancellationToken)
+    public static async Task<Http2Connection> OpenAsync(Route route, ClientProfile profile, Stream stream, ILogger logger, CancellationToken cancellationToken)
     {
-        var connection = new Http2Connection(origin, profile, stream, logger);
+        var connection = new Http2Connection(route, profile, stream, logger);
         await stream.WriteAsync(Preface(profile.Http2), cancellationToken).ConfigureAwait(false);
         await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
         _ = Task.Run(connection.ReadLoopAsync, CancellationToken.None);
@@ -200,6 +201,12 @@ internal sealed class Http2Connection : IHttpConnection
 
     internal async ValueTask<int> ReadBodyAsync(Http2Stream stream, Memory<byte> buffer, CancellationToken cancellationToken)
     {
+        // Go acknowledges nearly every read, so the size of the reads shows; HttpClient's are 128 KiB.
+        if (_flowControl == Http2FlowControl.Go && buffer.Length > GoReadSize)
+        {
+            buffer = buffer[..GoReadSize];
+        }
+
         var read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
         if (read > 0)
         {
@@ -463,9 +470,9 @@ internal sealed class Http2Connection : IHttpConnection
 
     private void CreditStream(Http2Stream stream, int bytes)
     {
-        // OkHttp acknowledges everything the app reads, even once the server ended the stream; Chromium only while the stream is open.
-        // Neither once it was reset.
-        if (stream.Error is not null || (_chromiumFlowControl && stream.RemoteEnded))
+        // OkHttp and Go acknowledge everything the app reads, even once the server ended the stream; Chromium and nghttp2 only while the
+        // stream is open. None once it was reset.
+        if (stream.Error is not null || (stream.RemoteEnded && _flowControl is Http2FlowControl.Chromium or Http2FlowControl.Nghttp2))
         {
             return;
         }
@@ -487,9 +494,9 @@ internal sealed class Http2Connection : IHttpConnection
         SendControl(Http2Frame.WindowUpdate(stream.Id, increment));
     }
 
-    /// <summary>OkHttp: at half the window. Chromium: past it, or after 5 seconds without a WINDOW_UPDATE, so a slow reader's server
-    /// doesn't think the stream is idle.</summary>
-    private bool ShouldAcknowledge(int unacknowledged, int threshold, long lastWindowUpdate) => _chromiumFlowControl
+    /// <summary>At the threshold. Chromium: past it, or after 5 seconds without a WINDOW_UPDATE, so a slow reader's server doesn't think
+    /// the stream is idle.</summary>
+    private bool ShouldAcknowledge(int unacknowledged, int threshold, long lastWindowUpdate) => _flowControl == Http2FlowControl.Chromium
         ? unacknowledged > threshold || Stopwatch.GetElapsedTime(lastWindowUpdate) >= SmallWindowUpdateDelay
         : unacknowledged >= threshold;
 

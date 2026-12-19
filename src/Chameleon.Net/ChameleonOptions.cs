@@ -13,7 +13,14 @@ public sealed class ChameleonOptions
 
     /// <summary>HTTP proxies tunnel https and wss with CONNECT and receive plain http and ws requests in absolute form, as OkHttp does; SOCKS5 proxies natively
     /// (<c>socks5://user:pass@host:1080</c>). Credentials come from the proxy URI or <see cref="IWebProxy.Credentials"/> and are sent preemptively.
-    /// The TLS and HTTP fingerprints seen by the target are unchanged.</summary>
+    /// SOCKS4 proxies (<c>socks4://userid@host:1080</c>) reach IPv4 only and take a user ID but no password; plain <c>socks4</c> resolves host names
+    /// locally, <c>socks4a</c> leaves that to the proxy. SOCKS URIs without a port use 1080.
+    /// <c>https</c> proxies are HTTP proxies reached over TLS, with the profile's ClientHello; <see cref="CertificateValidator"/> then checks the
+    /// proxy's certificate as well, against the proxy's host name.
+    /// The TLS and HTTP fingerprints seen by the target are unchanged.
+    /// <para>Asked once per request, so an <see cref="IWebProxy"/> that rotates is followed; connections and TLS sessions are only reused
+    /// through the same proxy with the same credentials. <see cref="Http.ChameleonRequestOptions.Proxy"/> and
+    /// <see cref="WebSockets.ChameleonWebSocketOptions.Proxy"/> replace it for one request or WebSocket.</para></summary>
     public IWebProxy? Proxy { get; set; }
 
     /// <summary>TCP connect plus TLS handshake.</summary>

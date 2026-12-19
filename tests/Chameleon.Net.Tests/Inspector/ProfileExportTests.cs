@@ -32,7 +32,45 @@ public sealed class ProfileExportTests
     [MemberData(nameof(ProfileNames))]
     public async Task ExportedProfileCompilesAndReproducesTheClient(string name)
     {
-        var original = Profiles[name];
+        foreach (var actual in await AssertRoundTripsAsync(Profiles[name]))
+        {
+            if (actual.Tls is not null)
+            {
+                Assert.Contains(name, actual.Client.TlsMatches);
+            }
+        }
+    }
+
+    /// <summary>What sets tools apart from browsers: headers that differ between protocols, caller headers after the client's own, Go's
+    /// HPACK and flow control, and WebSocket connections without ALPN.</summary>
+    [Fact]
+    public async Task ToolTraitsSurviveTheRoundTrip()
+    {
+        var okhttp = BuiltInProfiles.OkHttp4Android13;
+        static HeaderProfile Headers(string version, string[] order) => new(order, new Dictionary<RequestKind, IReadOnlyList<string>>(),
+            HeaderCasing.AsSpecified, new Dictionary<string, string> { ["User-Agent"] = $"Go-http-client/{version}", ["Accept-Encoding"] = "gzip" });
+        var go = okhttp with
+        {
+            Http2 = okhttp.Http2 with { Hpack = new HpackProfile(Indexing: HpackIndexing.Go), FlowControl = Http2FlowControl.Go },
+            Headers = Headers("2.0", ["*", "Cookie", "Content-Type", "Content-Length", "Accept-Encoding", "User-Agent"]) with
+            {
+                Http1 = Headers("1.1", ["Host", "User-Agent", "Content-Length", "*", "Content-Type", "Cookie", "Accept-Encoding"]),
+            },
+            WebSocket = new WebSocketProfile(["Host", "User-Agent", "Upgrade", "Connection", "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Accept-Encoding", "Cookie"], null, Alpn: []),
+        };
+
+        var reports = await AssertRoundTripsAsync(go);
+
+        var http1 = reports.Single(static r => r.Http!.Path == "/capture/fetch-plain").Http!.Headers.Select(static h => h.Name);
+        Assert.Equal(["Host", "User-Agent", "X-Capture-B", "X-Capture-A", "Cookie", "Accept-Encoding"], http1);
+        var http2 = reports.Single(static r => r.Http!.Path == "/capture/headers").Http!.Headers.Select(static h => h.Name);
+        Assert.Equal(["x-capture-b", "x-capture-a", "cookie", "accept-encoding", "user-agent"], http2);
+        Assert.Empty(reports.Single(static r => r.Http!.WebSocket).Tls!.Alpn);
+    }
+
+    /// <summary>The exported profile is compiled and must look identical to the inspector. Returns what it showed.</summary>
+    private static async Task<List<InspectionReport>> AssertRoundTripsAsync(ClientProfile original)
+    {
         var (originalReports, source) = await CaptureAsync(original, export: true);
 
         var exported = Compile(source!);
@@ -40,8 +78,9 @@ public sealed class ProfileExportTests
 
         Assert.Equal(original.Tls.Shuffle, exported.Tls.Shuffle);
         Assert.Equal(original.Tls.Grease, exported.Tls.Grease);
-        // The export states the HPACK rules it saw; a profile without them has the defaults.
-        Assert.Equal(original.Http2.Hpack ?? new HpackProfile(), exported.Http2.Hpack);
+        // The export states the HPACK rules it saw; a profile without them has the defaults. HTTP/1.1 clients show none.
+        var http2 = originalReports.Any(static r => r.Http!.Version == "2");
+        Assert.Equal(http2 ? original.Http2.Hpack ?? new HpackProfile() : null, exported.Http2.Hpack);
         Assert.Equal(originalReports.Count, exportedReports.Count);
         foreach (var (expected, actual) in originalReports.Zip(exportedReports))
         {
@@ -53,10 +92,45 @@ public sealed class ProfileExportTests
             Assert.Equal(expected.Http.Http2?.Akamai, actual.Http.Http2?.Akamai);
             Assert.Equal(expected.Http.Http2?.Priority, actual.Http.Http2?.Priority);
             Assert.Equal(expected.Http.Http2?.FirstStreamId, actual.Http.Http2?.FirstStreamId);
-            if (actual.Tls is not null)
+        }
+
+        return exportedReports;
+    }
+
+    /// <summary>A scripted capture names the tool, since its User-Agent has no platform or, like .NET's, doesn't exist.</summary>
+    [Fact]
+    public async Task ToolsAreNamedByTheirCapture()
+    {
+        var directory = Directory.CreateTempSubdirectory("chameleon-export-");
+        try
+        {
+            await using var server = await InspectorServer.StartAsync([new IPEndPoint(IPAddress.Loopback, 0), new IPEndPoint(IPAddress.IPv6Loopback, 0)], Certificate,
+                new ExportSettings(directory.FullName, BuiltIn: true, Client: "Curl", Label: "A tool", Platform: ClientPlatform.Linux, Version: "8.24"));
+            var okhttp = BuiltInProfiles.OkHttp4Android13;
+            var tool = okhttp with
             {
-                Assert.Contains(name, actual.Client.TlsMatches);
-            }
+                Tls = okhttp.Tls.WithAlpn([]),
+                Headers = new HeaderProfile(["Host"], new Dictionary<RequestKind, IReadOnlyList<string>>(), HeaderCasing.AsSpecified, new Dictionary<string, string>()),
+            };
+            using var client = Client(tool, new CookieContainer());
+            await SendAsync(client, HttpMethod.Get, $"https://localhost:{server.Port}/", RequestKind.Fetch);
+            await SendAsync(client, HttpMethod.Get, $"https://localhost:{server.Port}/profile/all", RequestKind.Fetch);
+
+            var source = await File.ReadAllTextAsync(Path.Combine(directory.FullName, "Curl8_24Linux.cs"), CancellationToken);
+            var alias = await File.ReadAllTextAsync(Path.Combine(directory.FullName, "Latest", "CurlLinux.cs"), CancellationToken);
+            var metadata = await File.ReadAllTextAsync(Path.Combine(directory.FullName, "Curl8_24Linux.json"), CancellationToken);
+
+            var type = CompileAssembly(source, alias).GetType("Chameleon.Net.Profiles.BuiltInProfiles")!;
+            var profile = (ClientProfile)type.GetProperty("CurlLinux")!.GetValue(null)!;
+            Assert.Equal(new ProfileIdentity("curl_8_24_linux", ClientPlatform.Linux, "Curl", "8.24"), profile.Identity);
+            Assert.Null(profile.Http2.Hpack);
+            // Explicit nulls: the capture scripts read both.
+            Assert.Contains("\"userAgent\": null", metadata, StringComparison.Ordinal);
+            Assert.Contains("\"akamai\": null", metadata, StringComparison.Ordinal);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
         }
     }
 
@@ -94,6 +168,50 @@ public sealed class ProfileExportTests
         }
     }
 
+    /// <summary>Go sorts its caller's headers: noted also when, as Go's, the profile has headers of its own for HTTP/1.1.</summary>
+    [Fact]
+    public async Task AClientThatReordersItsCallersHeadersIsNoted()
+    {
+        var okhttp = BuiltInProfiles.OkHttp4Android13;
+        var profile = okhttp with
+        {
+            Headers = okhttp.Headers with { Http1 = okhttp.Headers with { DefaultHeaders = new Dictionary<string, string> { ["User-Agent"] = "other" } } },
+        };
+        await using var server = await StartAsync();
+        using var client = Client(profile, new CookieContainer());
+        // A capture always adds B, then A.
+        client.DefaultRequestHeaders.Add("X-Capture-A", "a");
+        client.DefaultRequestHeaders.Add("X-Capture-B", "b");
+
+        await SendAsync(client, HttpMethod.Get, $"https://localhost:{server.Port}/", RequestKind.Fetch);
+        await SendAsync(client, HttpMethod.Get, $"http://localhost:{server.Port}/", RequestKind.Fetch);
+        var source = await SendAsync(client, HttpMethod.Get, $"https://localhost:{server.Port}/profile/all", RequestKind.Fetch);
+
+        Assert.NotNull(Compile(source).Headers.Http1);
+        Assert.Contains("The client doesn't keep the order of the headers its caller adds", source, StringComparison.Ordinal);
+    }
+
+    /// <summary>Edge adopts the user's languages a few seconds after it starts, whatever the protocol.</summary>
+    [Fact]
+    public async Task ASettingThatChangesDuringTheCaptureIsNotAProtocolDifference()
+    {
+        var original = BuiltInProfiles.Edge153Windows;
+        var changed = original with
+        {
+            Headers = original.Headers with { DefaultHeaders = new Dictionary<string, string>(original.Headers.DefaultHeaders) { ["Accept-Language"] = "fr" }, DefaultHeaderOverrides = null },
+        };
+        await using var server = await StartAsync();
+        using var before = Client(original, new CookieContainer());
+        using var after = Client(changed, new CookieContainer());
+
+        await SendAsync(before, HttpMethod.Get, $"https://localhost:{server.Port}/", RequestKind.Fetch);
+        await SendAsync(after, HttpMethod.Get, $"https://localhost:{server.Port}/", RequestKind.Fetch);
+        await SendAsync(after, HttpMethod.Get, $"http://localhost:{server.Port}/", RequestKind.Fetch);
+        var exported = Compile(await SendAsync(after, HttpMethod.Get, $"https://localhost:{server.Port}/profile/all", RequestKind.Fetch));
+
+        Assert.Null(exported.Headers.Http1);
+    }
+
     [Fact]
     public async Task ProfilesListsClientsAndExportsAnyOfThem()
     {
@@ -128,7 +246,7 @@ public sealed class ProfileExportTests
     }
 
     /// <summary>What <c>/capture</c> makes a browser do: navigation, fetch() GET and POST, WebSocket over TLS, then a navigation and a
-    /// fetch() over plain HTTP/1.1.</summary>
+    /// fetch() over plain HTTP/1.1. Some requests also carry the headers a scripted capture adds as a tool's caller.</summary>
     private static async Task<(List<InspectionReport> Reports, string? Source)> CaptureAsync(ClientProfile profile, bool export)
     {
         await using var server = await StartAsync();
@@ -141,6 +259,7 @@ public sealed class ProfileExportTests
 
         await SendAsync(client, HttpMethod.Get, $"{https}/capture", RequestKind.Navigate);
         await SendAsync(client, HttpMethod.Get, $"{https}/capture/fetch", RequestKind.Fetch);
+        await SendAsync(client, HttpMethod.Get, $"{https}/capture/headers", RequestKind.Fetch, callerHeaders: true);
         await SendAsync(client, HttpMethod.Post, $"{https}/capture/post", RequestKind.Fetch, "{\"capture\":true}");
         var connector = new ChameleonWebSocketConnector(Options(profile, cookies));
         using (var socket = await connector.ConnectAsync(new Uri($"wss://localhost:{server.Port}/capture/ws"), profile, cancellationToken: CancellationToken))
@@ -149,15 +268,22 @@ public sealed class ProfileExportTests
         }
 
         await SendAsync(client, HttpMethod.Get, $"{http}/capture/plain", RequestKind.Navigate);
-        await SendAsync(client, HttpMethod.Get, $"{http}/capture/fetch-plain", RequestKind.Fetch);
-        var source = export ? await SendAsync(client, HttpMethod.Get, $"{https}/profile", RequestKind.Fetch) : null;
+        await SendAsync(client, HttpMethod.Get, $"{http}/capture/fetch-plain", RequestKind.Fetch, callerHeaders: true);
+        var source = export ? await SendAsync(client, HttpMethod.Get, $"{https}/profile/all", RequestKind.Fetch) : null;
         return ([.. reports], source);
     }
 
-    private static async Task<string> SendAsync(HttpClient client, HttpMethod method, string url, RequestKind kind, string? json = null)
+    private static async Task<string> SendAsync(HttpClient client, HttpMethod method, string url, RequestKind kind, string? json = null,
+        bool callerHeaders = false)
     {
         using var request = new HttpRequestMessage(method, new Uri(url));
         request.Options.Set(ChameleonRequestOptions.Kind, kind);
+        if (callerHeaders)
+        {
+            request.Headers.Add("X-Capture-B", "b");
+            request.Headers.Add("X-Capture-A", "a");
+        }
+
         if (json is not null)
         {
             request.Content = new StringContent(json, Encoding.UTF8, "application/json");

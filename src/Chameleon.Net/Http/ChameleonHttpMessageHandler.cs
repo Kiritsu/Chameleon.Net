@@ -20,6 +20,7 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
     private const int MaxRefusedStreamAttempts = 20;
 
     private readonly ConnectionPool _pool;
+    private readonly ProxyRouting _routing;
 
     internal ConnectionPool Pool => _pool;
     private readonly bool _allowAutoRedirect;
@@ -69,7 +70,8 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
         };
 
         _logger = options.LoggerFactory?.CreateLogger(Log.Category) ?? NullLogger.Instance;
-        _pool = new ConnectionPool(profileSelector, tls, new ProxyRouting(new TcpTransport(), options.Proxy), options.ConnectTimeout, _logger);
+        _routing = new ProxyRouting(new TcpTransport(), options.Proxy, tls);
+        _pool = new ConnectionPool(profileSelector, tls, _routing, options.ConnectTimeout, _logger);
         _allowAutoRedirect = options.AllowAutoRedirect;
         _maxAutomaticRedirections = options.MaxAutomaticRedirections;
         _cookies = options.Cookies;
@@ -126,6 +128,8 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
         }
 
         var origin = OriginOf(uri);
+        // Once per request and not per attempt: a replay goes through the same proxy. A redirect is a new target, so it asks again.
+        var route = new Route(origin, _routing.Resolve(uri, request.Options.TryGetValue(ChameleonRequestOptions.Proxy, out var requestProxy) ? requestProxy : null));
         var cookieHeader = _cookies is not null && !request.Headers.Contains("Cookie") ? _cookies.GetCookieHeader(uri) : null;
         var http2PriorKnowledge = uri.Scheme == "http" && request.Version.Major >= 2 && request.VersionPolicy == HttpVersionPolicy.RequestVersionExact;
 
@@ -133,7 +137,7 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
         var refusals = 0;
         for (var attempt = 1; ; attempt++)
         {
-            var connection = await _pool.RentAsync(origin, http2PriorKnowledge, HttpContentReplay.IsReplayable(request.Content), cancellationToken).ConfigureAwait(false);
+            var connection = await _pool.RentAsync(route, http2PriorKnowledge, HttpContentReplay.IsReplayable(request.Content), cancellationToken).ConfigureAwait(false);
             try
             {
                 response = await connection.SendAsync(request, kind, cookieHeader, cancellationToken).ConfigureAwait(false);

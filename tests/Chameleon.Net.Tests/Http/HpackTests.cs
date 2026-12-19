@@ -1,5 +1,6 @@
 using System.Text;
 using Chameleon.Net.Http.Http2.Hpack;
+using Chameleon.Net.Profiles;
 
 namespace Chameleon.Net.Tests.Http;
 
@@ -120,10 +121,42 @@ public sealed class HpackTests
         }
     }
 
+    /// <summary>From golang.org/x/net's encoder: paths and cookies are indexed like any other field, a name alone by its last static entry
+    /// (:path is 5), and the table size is announced even when the peer's SETTINGS left it as it was.</summary>
     [Fact]
-    public void EncoderAndDecoderStayInSyncAcrossBlocks()
+    public void GoIndexesEveryField()
     {
-        var encoder = new HpackEncoder();
+        var encoder = new HpackEncoder(HpackIndexing.Go);
+        encoder.SetMaxTableSize(65536);
+        KeyValuePair<string, string>[] headers = [new(":method", "PUT"), new(":path", "/a"), new("accept-encoding", "gzip, deflate"), new("cookie", "a=1")];
+
+        // The size update, :method and :path by name, the static table's accept-encoding, and cookie by name (Huffman is shorter only there).
+        Assert.Equal("3fe11f" + "4303505554" + "45022f61" + "90" + "60821c01", Convert.ToHexStringLower(encoder.Encode(headers)));
+        Assert.Equal("c0" + "bf" + "90" + "be", Convert.ToHexStringLower(encoder.Encode(headers)));
+    }
+
+    [Fact]
+    public void GoDoesNotIndexFieldsLargerThanTheTable()
+    {
+        var encoder = new HpackEncoder(HpackIndexing.Go);
+        encoder.SetMaxTableSize(40);
+        encoder.Encode([new("a", "b")]);
+
+        var trace = new List<HpackFieldTrace>();
+        new HpackDecoder(4096).Decode(encoder.Encode([new("cookie", "a=1; b=2; c=3")]), trace);
+        Assert.Equal(HpackRepresentation.WithoutIndexing, Assert.Single(trace).Representation);
+
+        // The entry already there stays.
+        Assert.Equal("be", Convert.ToHexStringLower(encoder.Encode([new("a", "b")])));
+    }
+
+    [Theory]
+    [InlineData(HpackIndexing.OkHttp)]
+    [InlineData(HpackIndexing.Nghttp2)]
+    [InlineData(HpackIndexing.Go)]
+    public void EncoderAndDecoderStayInSyncAcrossBlocks(HpackIndexing indexing)
+    {
+        var encoder = new HpackEncoder(indexing);
         var decoder = new HpackDecoder(4096);
         KeyValuePair<string, string>[] headers =
         [

@@ -4,6 +4,7 @@ using System.Net.WebSockets;
 using Chameleon.Net.Profiles;
 using Chameleon.Net.Tests.Support;
 using Chameleon.Net.WebSockets;
+using Microsoft.AspNetCore.Builder;
 
 namespace Chameleon.Net.Tests.WebSockets;
 
@@ -30,6 +31,64 @@ public sealed class WebSocketOptionsTests
     }
 
     [Fact]
+    public async Task ConnectsThroughAnHttpsProxy()
+    {
+        using var certificate = TestCertificates.SelfSigned();
+        await using var server = new LoopbackWebSocketServer();
+        await using var proxy = new LoopbackProxy(ProxyKind.HttpConnect, certificate: certificate);
+        var connector = new ChameleonWebSocketConnector(new ChameleonOptions { Proxy = new FixedProxy(proxy.Uri()), CertificateValidator = new TrustAnyCertificate() });
+
+        using var webSocket = await connector.ConnectAsync(server.Uri, Profile, cancellationToken: CancellationToken);
+        await webSocket.SendTextAsync("ws over tls", CancellationToken);
+
+        Assert.Equal("ws over tls", await webSocket.ReceiveTextAsync(CancellationToken));
+        Assert.StartsWith($"GET http://127.0.0.1:{server.Port}/chat?room=1 HTTP/1.1", Assert.Single(proxy.Handshakes), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SecureWebSocketsAreTunnelledThroughAnHttpsProxy()
+    {
+        using var certificate = TestCertificates.SelfSigned();
+        await using var server = await KestrelHttp2Server.StartAsync(
+            static app =>
+            {
+                app.UseWebSockets();
+                app.Map("/ws", static async context =>
+                {
+                    using var accepted = await context.WebSockets.AcceptWebSocketAsync();
+                    await accepted.SendTextAsync(await accepted.ReceiveTextAsync(context.RequestAborted), context.RequestAborted);
+                });
+            },
+            certificate: certificate);
+        await using var proxy = new LoopbackProxy(ProxyKind.HttpConnect, certificate: certificate);
+        var connector = new ChameleonWebSocketConnector(new ChameleonOptions { Proxy = new FixedProxy(proxy.Uri()), CertificateValidator = new TrustAnyCertificate() });
+        var port = server.Url("/").Port;
+
+        using var webSocket = await connector.ConnectAsync(new Uri($"wss://127.0.0.1:{port}/ws"), Profile, cancellationToken: CancellationToken);
+        await webSocket.SendTextAsync("tls in tls", CancellationToken);
+
+        Assert.Equal("tls in tls", await webSocket.ReceiveTextAsync(CancellationToken));
+        Assert.StartsWith($"CONNECT 127.0.0.1:{port} HTTP/1.1", Assert.Single(proxy.Handshakes), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AConnectionCanUseItsOwnProxy()
+    {
+        await using var first = new LoopbackWebSocketServer();
+        await using var second = new LoopbackWebSocketServer();
+        await using var configured = new LoopbackProxy(ProxyKind.HttpConnect);
+        await using var own = new LoopbackProxy(ProxyKind.Socks5);
+        var connector = new ChameleonWebSocketConnector(new ChameleonOptions { Proxy = new FixedProxy(configured.Uri()) });
+
+        using var proxied = await connector.ConnectAsync(first.Uri, Profile, new ChameleonWebSocketOptions { Proxy = new FixedProxy(own.Uri()) }, CancellationToken);
+        using var direct = await connector.ConnectAsync(second.Uri, Profile, new ChameleonWebSocketOptions { Proxy = new WebProxy() }, CancellationToken);
+
+        Assert.EndsWith($"target=127.0.0.1:{first.Port}", Assert.Single(own.Handshakes), StringComparison.Ordinal);
+        Assert.StartsWith("GET /chat?room=1 HTTP/1.1", await second.RequestHead, StringComparison.Ordinal);
+        Assert.Empty(configured.Handshakes);
+    }
+
+    [Fact]
     public async Task ConnectsThroughASocks5Proxy()
     {
         await using var server = new LoopbackWebSocketServer();
@@ -40,6 +99,20 @@ public sealed class WebSocketOptionsTests
         await webSocket.SendTextAsync("socks", CancellationToken);
 
         Assert.Equal("socks", await webSocket.ReceiveTextAsync(CancellationToken));
+    }
+
+    [Fact]
+    public async Task ConnectsThroughASocks4Proxy()
+    {
+        await using var server = new LoopbackWebSocketServer();
+        await using var proxy = new LoopbackProxy(ProxyKind.Socks4);
+        var connector = new ChameleonWebSocketConnector(new ChameleonOptions { Proxy = new FixedProxy(proxy.Uri("alice")) });
+
+        using var webSocket = await connector.ConnectAsync(server.Uri, Profile, cancellationToken: CancellationToken);
+        await webSocket.SendTextAsync("socks4", CancellationToken);
+
+        Assert.Equal("socks4", await webSocket.ReceiveTextAsync(CancellationToken));
+        Assert.Equal($"userid=alice ip=127.0.0.1 target=127.0.0.1:{server.Port}", Assert.Single(proxy.Handshakes));
     }
 
     [Fact]

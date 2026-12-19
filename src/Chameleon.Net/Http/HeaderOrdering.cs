@@ -30,29 +30,25 @@ internal static class HeaderOrdering
         return ordered;
     }
 
-    /// <summary>Headers absent from <paramref name="order"/> come first, in their original order; listed headers follow in profile order.
+    /// <summary>Headers absent from <paramref name="order"/> come first, or at its <see cref="HeaderProfile.CallerHeaders"/> entry, in their
+    /// original order; listed headers are in profile order.
     /// Under <see cref="HeaderCasing.AsSpecified"/> listed names take the profile's spelling.</summary>
     public static List<KeyValuePair<string, string>> Order(
         IEnumerable<KeyValuePair<string, string>> headers, IReadOnlyList<string> order, HeaderCasing casing)
     {
-        var unlisted = new List<KeyValuePair<string, string>>();
-        var listed = new List<(int Rank, KeyValuePair<string, string> Header)>();
+        var unlistedRank = IndexOf(order, HeaderProfile.CallerHeaders);
+        var ranked = new List<(int Rank, KeyValuePair<string, string> Header)>();
 
         foreach (var (name, value) in headers)
         {
             var rank = IndexOf(order, name);
-            if (rank < 0)
-            {
-                unlisted.Add(new(ApplyCasing(name, name, casing), value));
-            }
-            else
-            {
-                listed.Add((rank, new(ApplyCasing(name, order[rank], casing), value)));
-            }
+            ranked.Add(rank < 0
+                ? (unlistedRank, new(ApplyCasing(name, name, casing), value))
+                : (rank, new(ApplyCasing(name, order[rank], casing), value)));
         }
 
-        unlisted.AddRange(listed.OrderBy(static entry => entry.Rank).Select(static entry => entry.Header));
-        return unlisted;
+        // Stable: unlisted headers share a rank and keep their order.
+        return [.. ranked.OrderBy(static entry => entry.Rank).Select(static entry => entry.Header)];
     }
 
     private static int IndexOf(IReadOnlyList<string> order, string name)

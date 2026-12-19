@@ -50,7 +50,7 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
             ResumeSessions = options.TlsSessionResumption,
             SessionCache = options.TlsSessionCache ?? new TlsSessionCache(),
         };
-        _routing = new ProxyRouting(new TcpTransport(), options.Proxy);
+        _routing = new ProxyRouting(new TcpTransport(), options.Proxy, _tlsConnectionFactory);
         _connectTimeout = options.ConnectTimeout;
         _cookies = options.Cookies;
         _logger = options.LoggerFactory?.CreateLogger(Log.Category) ?? NullLogger.Instance;
@@ -62,7 +62,7 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
         ArgumentNullException.ThrowIfNull(transport);
 
         _tlsConnectionFactory = tlsConnectionFactory;
-        _routing = new ProxyRouting(transport, null);
+        _routing = new ProxyRouting(transport, null, tlsConnectionFactory);
         _connectTimeout = Timeout.InfiniteTimeSpan;
     }
 
@@ -82,10 +82,11 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
             : null;
         var key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16));
         // ws:// behind an HTTP proxy goes to the proxy in absolute form, as OkHttp sends any plain-http request.
-        var forwardProxy = _routing.ForwardProxyFor(httpUri);
+        var proxy = _routing.Resolve(httpUri, options.Proxy);
+        var forwardProxy = HttpUris.IsSecure(uri.Scheme) ? null : _routing.ForwardProxyFor(proxy, profile);
         var requestHead = BuildRequestHead(uri, profile, options, key, cookieHeader, forwardProxy is null ? null : httpUri, forwardProxy?.Authorization);
 
-        var (connected, resumed) = await OpenStreamAsync(uri, httpUri, profile, forwardProxy, cancellationToken).ConfigureAwait(false);
+        var (connected, resumed) = await OpenStreamAsync(uri, proxy, profile, forwardProxy, cancellationToken).ConfigureAwait(false);
         var stream = new HttpReadStream(connected);
         try
         {
@@ -192,7 +193,8 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
             client.Add(new("Cookie", cookieHeader));
         }
 
-        foreach (var (name, value) in profile.Headers.DefaultsFor(RequestKind.WebSocket, http2: false))
+        var headers = profile.Headers.Over(http2: false);
+        foreach (var (name, value) in headers.DefaultsFor(RequestKind.WebSocket, http2: false))
         {
             if (!caller.Concat(client).Any(header => string.Equals(header.Key, name, StringComparison.OrdinalIgnoreCase)))
             {
@@ -200,7 +202,7 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
             }
         }
 
-        var ordered = HeaderOrdering.Order(caller, client, profile.WebSocket.HandshakeHeaderOrder, profile.Headers.Http1Casing, profile.Headers.OrderMode);
+        var ordered = HeaderOrdering.Order(caller, client, profile.WebSocket.HandshakeHeaderOrder, headers.Http1Casing, headers.OrderMode);
         if (proxyAuthorization is not null)
         {
             ordered = [.. ordered, new("Proxy-Authorization", proxyAuthorization)];
@@ -209,11 +211,11 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
         return Http1RequestHead.Encode("GET", absoluteTarget?.GetComponents(UriComponents.HttpRequestUrl, UriFormat.UriEscaped) ?? uri.PathAndQuery, ordered);
     }
 
-    private async Task<(Stream Stream, bool Resumed)> OpenStreamAsync(Uri uri, Uri httpUri, ClientProfile profile, ForwardProxy? forwardProxy, CancellationToken cancellationToken)
+    private async Task<(Stream Stream, bool Resumed)> OpenStreamAsync(Uri uri, ProxyServer? proxy, ClientProfile profile, ForwardProxy? forwardProxy, CancellationToken cancellationToken)
     {
         var host = HttpUris.ConnectHost(uri);
         var port = HttpUris.Port(uri);
-        var transport = _routing.For(httpUri, profile);
+        var transport = _routing.TransportThrough(proxy, profile);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(_connectTimeout);
 

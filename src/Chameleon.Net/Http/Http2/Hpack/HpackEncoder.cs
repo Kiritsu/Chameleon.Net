@@ -18,16 +18,16 @@ internal sealed class HpackEncoder(HpackIndexing indexing = HpackIndexing.OkHttp
     private int _smallestSizeSinceLastBlock = int.MaxValue;
 
     /// <summary>The largest table the encoder uses, whatever the peer allows: OkHttp's SETTINGS_HEADER_TABLE_SIZE_LIMIT, nghttp2's
-    /// default deflate buffer.</summary>
-    private int TableSizeLimit => indexing == HpackIndexing.Nghttp2 ? 4096 : 16384;
+    /// default deflate buffer, Go's <c>Transport.MaxEncoderHeaderTableSize</c>.</summary>
+    private int TableSizeLimit => indexing == HpackIndexing.OkHttp ? 16384 : 4096;
 
     /// <summary>Applies the peer's SETTINGS_HEADER_TABLE_SIZE like OkHttp's <c>resizeHeaderTable</c> and nghttp2's
     /// <c>nghttp2_hd_deflate_change_table_size</c>: announced at the start of the next block, preceded by the smallest intermediate size
-    /// when the table shrank in between.</summary>
+    /// when the table shrank in between. Go announces the size even when it stays the same.</summary>
     public void SetMaxTableSize(int peerMaxTableSize)
     {
         var size = Math.Min(peerMaxTableSize, TableSizeLimit);
-        if (size == _table.MaxSize)
+        if (size == _table.MaxSize && indexing != HpackIndexing.Go)
         {
             return;
         }
@@ -58,13 +58,17 @@ internal sealed class HpackEncoder(HpackIndexing indexing = HpackIndexing.OkHttp
 
         foreach (var (name, value) in headers)
         {
-            if (indexing == HpackIndexing.Nghttp2)
+            switch (indexing)
             {
-                EncodeNghttp2(block, name, value);
-            }
-            else
-            {
-                EncodeOkHttp(block, name, value);
+                case HpackIndexing.Nghttp2:
+                    EncodeNghttp2(block, name, value);
+                    break;
+                case HpackIndexing.Go:
+                    EncodeGo(block, name, value);
+                    break;
+                default:
+                    EncodeOkHttp(block, name, value);
+                    break;
             }
         }
 
@@ -134,6 +138,40 @@ internal sealed class HpackEncoder(HpackIndexing indexing = HpackIndexing.OkHttp
         {
             WriteLiteral(block, nameIndex, 6, 0x40, name, value);
             _table.Add(name, value);
+        }
+    }
+
+    /// <summary>Go's <c>hpack.Encoder.WriteField</c>: any full match, static or dynamic, is indexed; everything else that fits the table is a
+    /// literal with incremental indexing.</summary>
+    private void EncodeGo(List<byte> block, string name, string value)
+    {
+        var exact = HpackStaticTable.IndexOf(name, value);
+        if (exact == 0)
+        {
+            exact = DynamicIndex(_table.IndexOf(name, value));
+        }
+
+        if (exact > 0)
+        {
+            HpackInteger.Write(block, exact, 7, 0x80);
+            return;
+        }
+
+        // Go's static table maps each name to its last entry (:path to 5, :method to 3); the other encoders use the first.
+        var nameIndex = HpackStaticTable.LastIndexOfName(name);
+        if (nameIndex == 0)
+        {
+            nameIndex = DynamicIndex(_table.IndexOfName(name));
+        }
+
+        if (name.Length + value.Length + HpackDynamicTable.EntryOverhead <= _table.MaxSize)
+        {
+            WriteLiteral(block, nameIndex, 6, 0x40, name, value);
+            _table.Add(name, value);
+        }
+        else
+        {
+            WriteLiteral(block, nameIndex, 4, 0x00, name, value);
         }
     }
 

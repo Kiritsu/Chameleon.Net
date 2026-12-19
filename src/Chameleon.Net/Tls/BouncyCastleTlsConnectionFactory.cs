@@ -57,7 +57,8 @@ public sealed class BouncyCastleTlsConnectionFactory : ITlsConnectionFactory
         ArgumentOutOfRangeException.ThrowIfGreaterThan(port, IPEndPoint.MaxPort);
         ArgumentNullException.ThrowIfNull(profile);
 
-        var ticket = ResumeSessions && profile.Extensions.OfType<PskKeyExchangeModesExtension>().Any() ? SessionCache.Take(host, port, profile, _certificateValidator) : null;
+        var proxy = (transport as ProxiedTransport)?.Proxy;
+        var ticket = ResumeSessions && profile.Extensions.OfType<PskKeyExchangeModesExtension>().Any() ? SessionCache.Take(host, port, profile, _certificateValidator, proxy) : null;
         try
         {
             return await HandshakeAsync(transport, host, port, profile, ticket, cancellationToken).ConfigureAwait(false);
@@ -82,7 +83,8 @@ public sealed class BouncyCastleTlsConnectionFactory : ITlsConnectionFactory
         ChameleonTlsClientProtocol? protocol = null;
         try
         {
-            Action<SessionTicket>? onTicket = ResumeSessions ? received => SessionCache.Add(host, port, profile, _certificateValidator, received) : null;
+            var proxy = (transport as ProxiedTransport)?.Proxy;
+            Action<SessionTicket>? onTicket = ResumeSessions ? received => SessionCache.Add(host, port, profile, _certificateValidator, received, proxy) : null;
             // One set of GREASE values and one extension order per connection, so a retried ClientHello (after HelloRetryRequest) matches the first.
             var encoder = _encoder is ClientHelloEncoder shared ? shared.ForConnection() : _encoder;
             protocol = new ChameleonTlsClientProtocol(profile, encoder, ticket, onTicket);

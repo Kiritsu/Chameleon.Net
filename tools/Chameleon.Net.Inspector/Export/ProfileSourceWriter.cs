@@ -36,8 +36,13 @@ internal static class ProfileSourceWriter
         var shuffled = export.Profile.Tls.Shuffle != ExtensionShufflePolicy.None;
         var source = new StringBuilder()
             .AppendLine("namespace Chameleon.Net.Profiles;")
-            .AppendLine()
-            .AppendLine("public static partial class BuiltInProfiles")
+            .AppendLine();
+        if (export.PropertyName.Contains('_', StringComparison.Ordinal))
+        {
+            source.AppendLine("#pragma warning disable CA1707 // The underscore is the version's dot: 8.24 isn't 82.4.").AppendLine();
+        }
+
+        source.AppendLine("public static partial class BuiltInProfiles")
             .AppendLine("{")
             .AppendLine(CultureInfo.InvariantCulture, $"    /// <summary>{Xml(label)}.")
             .AppendLine(CultureInfo.InvariantCulture, $"    /// <para>Captured {captured:yyyy-MM-dd} by the Chameleon.Net Inspector's automated capture (eng/profile-capture), then reviewed.</para>")
@@ -81,7 +86,7 @@ internal static class ProfileSourceWriter
             .AppendLine(CultureInfo.InvariantCulture, $"        Identity: new ProfileIdentity({Literal(profile.Identity.Name)}, ClientPlatform.{profile.Identity.Platform}, {Literal(profile.Identity.ClientFamily)}, {Literal(profile.Identity.Version)}),");
         WriteTls(source, profile.Tls);
         WriteHttp2(source, profile.Http2);
-        WriteHeaders(source, profile.Headers);
+        WriteHeaders(source, "Headers", profile.Headers, "),");
         WriteWebSocket(source, profile.WebSocket);
     }
 
@@ -156,9 +161,9 @@ internal static class ProfileSourceWriter
         source.AppendLine("),");
     }
 
-    private static void WriteHeaders(StringBuilder source, HeaderProfile headers)
+    private static void WriteHeaders(StringBuilder source, string parameter, HeaderProfile headers, string end)
     {
-        source.AppendLine("        Headers: new HeaderProfile(");
+        source.AppendLine(CultureInfo.InvariantCulture, $"        {parameter}: new HeaderProfile(");
         List(source, "            HeaderOrder: ", headers.HeaderOrder.Select(Literal), ",");
         if (headers.Overrides.Count == 0)
         {
@@ -196,7 +201,16 @@ internal static class ProfileSourceWriter
             source.AppendLine("            DefaultHeaderOverrides: null,");
         }
 
-        source.AppendLine(CultureInfo.InvariantCulture, $"            Http2OnlyHeaders: {(headers.Http2OnlyHeaders is null ? "null" : $"[{string.Join(", ", headers.Http2OnlyHeaders.Select(Literal))}]")}),");
+        source.Append(CultureInfo.InvariantCulture, $"            Http2OnlyHeaders: {(headers.Http2OnlyHeaders is null ? "null" : $"[{string.Join(", ", headers.Http2OnlyHeaders.Select(Literal))}]")}");
+        if (headers.Http1 is { } http1)
+        {
+            source.AppendLine(",");
+            var nested = new StringBuilder();
+            WriteHeaders(nested, "Http1", http1, ")");
+            source.Append("    ").Append(nested.ToString().TrimEnd().ReplaceLineEndings(Environment.NewLine + "    "));
+        }
+
+        source.AppendLine(end);
     }
 
     private static void WriteWebSocket(StringBuilder source, WebSocketProfile webSocket)
@@ -231,6 +245,7 @@ internal static class ProfileSourceWriter
         EncryptedClientHelloGreaseExtension ech =>
             $"new EncryptedClientHelloGreaseExtension(AeadIds: {(ech.AeadIds is null ? "null" : $"[{Hex(ech.AeadIds)}]")}, PayloadLengths: {(ech.PayloadLengths is null ? "null" : $"[{string.Join(", ", ech.PayloadLengths)}]")})",
         RenegotiationInfoExtension => "new RenegotiationInfoExtension()",
+        RawExtension { Body.IsEmpty: true } raw => $"new RawExtension({raw.Type}, default)",
         RawExtension raw => $"new RawExtension({raw.Type}, new byte[] {{ {Bytes(raw.Body.Span)} }})",
         _ => throw new NotSupportedException(extension.GetType().Name),
     };

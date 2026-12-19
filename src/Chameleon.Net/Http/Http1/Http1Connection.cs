@@ -19,16 +19,18 @@ internal sealed class Http1Connection : IHttpConnection
 
     /// <param name="forwardProxy">Set when <paramref name="stream"/> goes to an HTTP proxy rather than the origin: requests then use the
     /// absolute form (<c>GET http://host/path</c>) and carry Proxy-Authorization, as OkHttp sends plain-http requests to a proxy.</param>
-    public Http1Connection(Origin origin, ClientProfile profile, Stream stream, Action<Http1Connection> release, ForwardProxy? forwardProxy = null)
+    public Http1Connection(Route route, ClientProfile profile, Stream stream, Action<Http1Connection> release, ForwardProxy? forwardProxy = null)
     {
         _forwardProxy = forwardProxy;
-        Origin = origin;
+        Route = route;
         Profile = profile;
         _stream = new HttpReadStream(stream);
         _release = release;
     }
 
-    public Origin Origin { get; }
+    public Route Route { get; }
+
+    public Origin Origin => Route.Origin;
 
     public ClientProfile Profile { get; }
 
@@ -193,7 +195,7 @@ internal sealed class Http1Connection : IHttpConnection
             // RFC 9112 §6.3: Transfer-Encoding wins over Content-Length; a non-chunked final coding means close-delimited.
             return string.Equals(transferCodings[^1], "chunked", StringComparison.OrdinalIgnoreCase)
                 ? new ChunkedBodyStream(this, _stream)
-                : new CloseDelimitedBodyStream(this, _stream);
+                : new CloseDelimitedBodyStream(this, _stream, closeNotifyOptional: _forwardProxy is not null);
         }
 
         var lengths = head.GetValues("Content-Length")
@@ -202,7 +204,7 @@ internal sealed class Http1Connection : IHttpConnection
             .ToList();
         if (lengths.Count == 0)
         {
-            return new CloseDelimitedBodyStream(this, _stream);
+            return new CloseDelimitedBodyStream(this, _stream, closeNotifyOptional: _forwardProxy is not null);
         }
 
         if (lengths.Count > 1 || !long.TryParse(lengths[0], NumberStyles.None, CultureInfo.InvariantCulture, out var length))

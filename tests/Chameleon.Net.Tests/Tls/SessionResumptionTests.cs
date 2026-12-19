@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Chameleon.Net.Fingerprints;
+using Chameleon.Net.Http;
 using Chameleon.Net.Profiles;
 using Chameleon.Net.Tests.Support;
 using Chameleon.Net.Tls;
@@ -106,6 +107,78 @@ public sealed class SessionResumptionTests
         Add(BuiltInProfiles.Chromium152Windows.Tls);
         Assert.Null(cache.Take("example.com", 443, BuiltInProfiles.Edge153Windows.Tls, validator));
         Assert.NotNull(cache.Take("example.com", 443, BuiltInProfiles.Chromium152Windows.Tls.WithAlpn(["http/1.1"]), validator));
+    }
+
+    /// <summary>A session resumed through another proxy would tell the server that both exits are the same client.</summary>
+    [Fact]
+    public void TicketsAreNotSharedAcrossProxiesOrTheirCredentials()
+    {
+        var cache = new TlsSessionCache();
+        var validator = new TrustAnyCertificate();
+        var okhttp = BuiltInProfiles.OkHttp4Android13.Tls;
+        var proxy = new ProxyServer("http", "proxy.example", 8080, "session-1", "secret");
+        cache.Add("example.com", 443, okhttp, validator, Ticket(), proxy);
+
+        Assert.Null(cache.Take("example.com", 443, okhttp, validator));
+        Assert.Null(cache.Take("example.com", 443, okhttp, validator, proxy with { Host = "other.example" }));
+        Assert.Null(cache.Take("example.com", 443, okhttp, validator, proxy with { UserName = "session-2" }));
+        Assert.NotNull(cache.Take("example.com", 443, okhttp, validator, proxy with { }));
+    }
+
+    /// <summary>Providers hand out exits by user name, so a long-running client can go through any number of "proxies".</summary>
+    [Fact]
+    public void RotatingProxiesDoNotGrowTheCacheForever()
+    {
+        var cache = new TlsSessionCache();
+        var validator = new TrustAnyCertificate();
+        var okhttp = BuiltInProfiles.OkHttp4Android13.Tls;
+        static ProxyServer Proxy(int i) => new("http", "proxy.example", 8080, $"session-{i}", "secret");
+
+        for (var i = 0; i < TlsSessionCache.MaxKeys + 10; i++)
+        {
+            cache.Add("example.com", 443, okhttp, validator, Ticket(), Proxy(i));
+        }
+
+        Assert.Equal(TlsSessionCache.MaxKeys, cache.KeyCount);
+        Assert.Null(cache.Take("example.com", 443, okhttp, validator, Proxy(9)));
+        Assert.NotNull(cache.Take("example.com", 443, okhttp, validator, Proxy(10)));
+        Assert.Equal(TlsSessionCache.MaxKeys - 1, cache.KeyCount);
+    }
+
+    private static SessionTicket Ticket() => new([1], Psk, 0, CryptoHashAlgorithm.sha256, 0, Stopwatch.GetTimestamp(), TimeSpan.FromHours(1));
+
+    [Fact]
+    public async Task OnlyConnectionsThroughTheSameProxyResumeASession()
+    {
+        var cancellationToken = TestContext.Current.CancellationToken;
+        using var certificate = TestCertificates.SelfSigned();
+        await using var server = await KestrelHttp2Server.StartAsync(static app => app.MapGet("/", static () => "ok"), certificate: certificate);
+        await using var proxy = new LoopbackProxy(ProxyKind.HttpConnect);
+        var logs = new CapturingLoggerProvider();
+        using var loggerFactory = LoggerFactory.Create(builder => builder.AddProvider(logs).SetMinimumLevel(LogLevel.Debug));
+        var options = new ChameleonOptions { CertificateValidator = new TrustAnyCertificate(), TlsSessionCache = new TlsSessionCache(), LoggerFactory = loggerFactory };
+
+        await GetAsync("session-1");
+        await GetAsync("session-2");
+        await GetAsync("session-1");
+        await GetAsync(null);
+
+        Assert.Equal(["False", "False", "True", "False"],
+            logs.Messages.Where(static m => m.StartsWith("Connected to", StringComparison.Ordinal)).Select(static m => m[(m.LastIndexOf(' ') + 1)..]));
+
+        // A new handler each time, so every request opens a connection; only the session cache is shared.
+        async Task GetAsync(string? user)
+        {
+            using var client = new HttpClient(new ChameleonHttpMessageHandler(BuiltInProfiles.OkHttp4Android13, options));
+            using var request = new HttpRequestMessage(HttpMethod.Get, server.Url("/"));
+            if (user is not null)
+            {
+                request.Options.Set(ChameleonRequestOptions.Proxy, new FixedProxy(proxy.Uri(user)));
+            }
+
+            using var response = await client.SendAsync(request, cancellationToken);
+            Assert.Equal("ok", await response.Content.ReadAsStringAsync(cancellationToken));
+        }
     }
 
     /// <summary>End to end against the OS TLS stack (SChannel on Windows) through Kestrel: tickets it issues are taken and accepted.</summary>
