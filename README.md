@@ -159,11 +159,31 @@ var connector = new ChameleonWebSocketConnector(options);
   - Plain `socks4://` looks host names up with your own DNS, which reveals them locally and can return different
     addresses than the proxy's location would. `socks4a://` (or `socks5://`) lets the proxy resolve them.
   - SOCKS URIs without a port use 1080.
+  - It can change from one request to the next, see [below](#a-proxy-per-request).
 - **`Cookies`**: a `CookieContainer`, sent at the profile's position and filled from `Set-Cookie`.
 - **`TlsSessionResumption`** (on by default) and **`TlsSessionCache`**: give the handler and the WebSocket connector
   the same cache and the WebSocket connection resumes the TLS session of earlier requests, as one OkHttpClient does.
 - **`CertificateValidator`**: defaults to the OS trust store.
 - **`ConnectTimeout`**, **`AllowAutoRedirect`**, **`MaxAutomaticRedirections`**, **`LoggerFactory`**.
+
+### A proxy per request
+
+One client can send each request, or WebSocket, through its own proxy instead of the one in the options:
+
+```csharp
+using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.example.com/");
+request.Options.Set(ChameleonRequestOptions.Proxy, new WebProxy("http://session-42:pass@proxy.example:8080"));
+using var response = await client.SendAsync(request);
+
+using var socket = await connector.ConnectAsync(uri, profile, new ChameleonWebSocketOptions { Proxy = new WebProxy("socks5://proxy.example") });
+```
+
+- `new WebProxy()`, without an address, goes direct. Redirects stay on the request's proxy.
+- `ChameleonOptions.Proxy` is asked once per request, so an `IWebProxy` that rotates works too.
+- Connections and TLS sessions are reused only through the same proxy with the same credentials: a connection or a
+  resumed session never ties two exit addresses together. Cookies do, if both use the same `CookieContainer`, and the
+  profile is still chosen per connection by `ProfileSelector`.
+- The pool keeps five idle connections in total, as OkHttp does, not five per proxy.
 
 ### IHttpClientFactory and dependency injection
 
@@ -185,8 +205,8 @@ services.AddChameleonWebSocketConnector(); // ChameleonWebSocketConnector and IW
 
 - Logging goes to the container's `ILoggerFactory`.
 - Every client and the WebSocket connector share one `TlsSessionCache`, so a WebSocket resumes the TLS session of earlier
-  requests to the same host, like one OkHttpClient used for both. Tickets are still kept apart per profile and per
-  certificate validator.
+  requests to the same host, like one OkHttpClient used for both. Tickets are still kept apart per profile, per proxy
+  and per certificate validator.
 - `UseChameleon` sets the handler lifetime to infinite. The handler closes idle connections itself (OkHttp's pool
   rules), and IHttpClientFactory's default two-minute rotation would throw away its connections, TLS sessions and
   cookies, which the real clients keep. Call `SetHandlerLifetime` afterwards to change it.

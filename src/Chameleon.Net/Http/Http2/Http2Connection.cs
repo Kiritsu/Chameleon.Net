@@ -62,9 +62,9 @@ internal sealed class Http2Connection : IHttpConnection
     private bool _headerBlockEndStream;
     private int _pushPromisedStreamId;
 
-    private Http2Connection(Origin origin, ClientProfile profile, Stream stream, ILogger logger)
+    private Http2Connection(Route route, ClientProfile profile, Stream stream, ILogger logger)
     {
-        Origin = origin;
+        Route = route;
         Profile = profile;
         _stream = stream;
         _logger = logger;
@@ -92,7 +92,9 @@ internal sealed class Http2Connection : IHttpConnection
         _nextStreamId = Math.Max(afterPriorityFrames, (int)(profile.Http2.FirstStreamId | 1));
     }
 
-    public Origin Origin { get; }
+    public Route Route { get; }
+
+    public Origin Origin => Route.Origin;
 
     public ClientProfile Profile { get; }
 
@@ -128,9 +130,9 @@ internal sealed class Http2Connection : IHttpConnection
         }
     }
 
-    public static async Task<Http2Connection> OpenAsync(Origin origin, ClientProfile profile, Stream stream, ILogger logger, CancellationToken cancellationToken)
+    public static async Task<Http2Connection> OpenAsync(Route route, ClientProfile profile, Stream stream, ILogger logger, CancellationToken cancellationToken)
     {
-        var connection = new Http2Connection(origin, profile, stream, logger);
+        var connection = new Http2Connection(route, profile, stream, logger);
         await stream.WriteAsync(Preface(profile.Http2), cancellationToken).ConfigureAwait(false);
         await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
         _ = Task.Run(connection.ReadLoopAsync, CancellationToken.None);

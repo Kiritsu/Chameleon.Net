@@ -82,10 +82,11 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
             : null;
         var key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16));
         // ws:// behind an HTTP proxy goes to the proxy in absolute form, as OkHttp sends any plain-http request.
-        var forwardProxy = _routing.ForwardProxyFor(httpUri, profile);
+        var proxy = _routing.Resolve(httpUri, options.Proxy);
+        var forwardProxy = HttpUris.IsSecure(uri.Scheme) ? null : _routing.ForwardProxyFor(proxy, profile);
         var requestHead = BuildRequestHead(uri, profile, options, key, cookieHeader, forwardProxy is null ? null : httpUri, forwardProxy?.Authorization);
 
-        var (connected, resumed) = await OpenStreamAsync(uri, httpUri, profile, forwardProxy, cancellationToken).ConfigureAwait(false);
+        var (connected, resumed) = await OpenStreamAsync(uri, proxy, profile, forwardProxy, cancellationToken).ConfigureAwait(false);
         var stream = new HttpReadStream(connected);
         try
         {
@@ -209,11 +210,11 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
         return Http1RequestHead.Encode("GET", absoluteTarget?.GetComponents(UriComponents.HttpRequestUrl, UriFormat.UriEscaped) ?? uri.PathAndQuery, ordered);
     }
 
-    private async Task<(Stream Stream, bool Resumed)> OpenStreamAsync(Uri uri, Uri httpUri, ClientProfile profile, ForwardProxy? forwardProxy, CancellationToken cancellationToken)
+    private async Task<(Stream Stream, bool Resumed)> OpenStreamAsync(Uri uri, ProxyServer? proxy, ClientProfile profile, ForwardProxy? forwardProxy, CancellationToken cancellationToken)
     {
         var host = HttpUris.ConnectHost(uri);
         var port = HttpUris.Port(uri);
-        var transport = _routing.For(httpUri, profile);
+        var transport = _routing.TransportThrough(proxy, profile);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(_connectTimeout);
 

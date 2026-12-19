@@ -1,6 +1,6 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using Chameleon.Net.Profiles;
+using Chameleon.Net.Transport;
 using Org.BouncyCastle.Tls.Crypto;
 
 namespace Chameleon.Net.Tls;
@@ -25,42 +25,93 @@ internal sealed record SessionTicket(byte[] Identity, byte[] Psk, int PrfAlgorit
 /// both REST calls and WebSockets.</summary>
 /// <remarks>Each ticket is used once, as BoringSSL (Chrome, Conscrypt) does. Tickets are also kept apart per profile instance (an ALPN
 /// variant made with WithAlpn counts as its original), so a ticket never links connections made under different profiles, even ones
-/// with identical ClientHellos such as Chromium and Edge; and per certificate validator, because a resumed session skips certificate
-/// validation: a ticket obtained under a lax validator must not let a stricter one connect unchecked.</remarks>
+/// with identical ClientHellos such as Chromium and Edge; per certificate validator, because a resumed session skips certificate
+/// validation: a ticket obtained under a lax validator must not let a stricter one connect unchecked; and per proxy (with its credentials),
+/// because a resumed session would tell the server that two exit addresses are the same client.</remarks>
 public sealed class TlsSessionCache
 {
-    private const int MaxTicketsPerHost = 8;
+    private const int MaxTicketsPerKey = 8;
 
-    private readonly ConcurrentDictionary<(string Host, int Port, TlsProfile Scope, IServerCertificateValidator Validator), ConcurrentQueue<SessionTicket>> _tickets = new();
+    /// <summary>Rotating proxies, or the user names that pick their exits, would otherwise grow the cache forever.</summary>
+    internal const int MaxKeys = 1024;
 
-    internal void Add(string host, int port, TlsProfile profile, IServerCertificateValidator validator, SessionTicket ticket)
+    private readonly Lock _lock = new();
+    private readonly Dictionary<Key, Entry> _entries = [];
+    private long _clock;
+
+    /// <summary>For tests.</summary>
+    internal int KeyCount
     {
-        var queue = _tickets.GetOrAdd(Key(host, port, profile, validator), static _ => new ConcurrentQueue<SessionTicket>());
-        queue.Enqueue(ticket);
-        while (queue.Count > MaxTicketsPerHost && queue.TryDequeue(out _))
+        get
         {
+            lock (_lock)
+            {
+                return _entries.Count;
+            }
         }
     }
 
-    internal SessionTicket? Take(string host, int port, TlsProfile profile, IServerCertificateValidator validator)
+    /// <param name="proxy">The proxy the connection went through; null when direct.</param>
+    internal void Add(string host, int port, TlsProfile profile, IServerCertificateValidator validator, SessionTicket ticket, ProxyServer? proxy = null)
     {
-        if (!_tickets.TryGetValue(Key(host, port, profile, validator), out var queue))
+        var key = KeyOf(host, port, profile, validator, proxy);
+        lock (_lock)
         {
-            return null;
-        }
-
-        while (queue.TryDequeue(out var ticket))
-        {
-            if (!ticket.IsExpired)
+            if (!_entries.TryGetValue(key, out var entry))
             {
-                return ticket;
+                if (_entries.Count >= MaxKeys)
+                {
+                    _entries.Remove(_entries.MinBy(static candidate => candidate.Value.LastAdded).Key);
+                }
+
+                _entries[key] = entry = new Entry();
+            }
+
+            entry.LastAdded = ++_clock;
+            entry.Tickets.Enqueue(ticket);
+            if (entry.Tickets.Count > MaxTicketsPerKey)
+            {
+                entry.Tickets.Dequeue();
             }
         }
+    }
 
-        return null;
+    internal SessionTicket? Take(string host, int port, TlsProfile profile, IServerCertificateValidator validator, ProxyServer? proxy = null)
+    {
+        var key = KeyOf(host, port, profile, validator, proxy);
+        lock (_lock)
+        {
+            if (!_entries.TryGetValue(key, out var entry))
+            {
+                return null;
+            }
+
+            SessionTicket? found = null;
+            while (found is null && entry.Tickets.TryDequeue(out var ticket))
+            {
+                found = ticket.IsExpired ? null : ticket;
+            }
+
+            if (entry.Tickets.Count == 0)
+            {
+                _entries.Remove(key);
+            }
+
+            return found;
+        }
     }
 
     // TlsProfile equality compares its lists by reference, so distinct profile instances never share a key.
-    private static (string, int, TlsProfile, IServerCertificateValidator) Key(string host, int port, TlsProfile profile, IServerCertificateValidator validator) =>
-        (host, port, profile.SessionScope ?? profile, validator);
+    private static Key KeyOf(string host, int port, TlsProfile profile, IServerCertificateValidator validator, ProxyServer? proxy) =>
+        new(host, port, profile.SessionScope ?? profile, validator, proxy);
+
+    private readonly record struct Key(string Host, int Port, TlsProfile Scope, IServerCertificateValidator Validator, ProxyServer? Proxy);
+
+    private sealed class Entry
+    {
+        public Queue<SessionTicket> Tickets { get; } = new();
+
+        /// <summary>Position in the order of additions; the entry added to longest ago is evicted first.</summary>
+        public long LastAdded { get; set; }
+    }
 }

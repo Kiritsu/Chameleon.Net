@@ -19,16 +19,18 @@ internal sealed class Http1Connection : IHttpConnection
 
     /// <param name="forwardProxy">Set when <paramref name="stream"/> goes to an HTTP proxy rather than the origin: requests then use the
     /// absolute form (<c>GET http://host/path</c>) and carry Proxy-Authorization, as OkHttp sends plain-http requests to a proxy.</param>
-    public Http1Connection(Origin origin, ClientProfile profile, Stream stream, Action<Http1Connection> release, ForwardProxy? forwardProxy = null)
+    public Http1Connection(Route route, ClientProfile profile, Stream stream, Action<Http1Connection> release, ForwardProxy? forwardProxy = null)
     {
         _forwardProxy = forwardProxy;
-        Origin = origin;
+        Route = route;
         Profile = profile;
         _stream = new HttpReadStream(stream);
         _release = release;
     }
 
-    public Origin Origin { get; }
+    public Route Route { get; }
+
+    public Origin Origin => Route.Origin;
 
     public ClientProfile Profile { get; }
 
