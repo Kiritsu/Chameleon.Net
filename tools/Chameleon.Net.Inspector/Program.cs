@@ -4,12 +4,14 @@ using System.Text.Json;
 using Chameleon.Net.Inspector;
 using Chameleon.Net.Inspector.Reports;
 using Chameleon.Net.Inspector.Server;
+using Chameleon.Net.Profiles;
 
 const string usage = """
     Chameleon.Net Inspector: shows what a CDN can see of a client (JA3/JA4, Akamai HTTP/2, JA4H, header order) and where it contradicts its User-Agent.
 
     Usage: Chameleon.Net.Inspector [--port 8443] [--listen loopback|any|<address>] [--cert <file.pfx> [--cert-password <password>]] [--log <file.jsonl>]
-                                   [--connection-log <file.jsonl>] [--export-dir <dir>] [--export-format standalone|builtin] [--export-client <name>] [--export-label <text>]
+                                   [--connection-log <file.jsonl>] [--export-dir <dir>] [--export-format standalone|builtin] [--export-client <name>]
+                                   [--export-platform <platform>] [--export-version <version>] [--export-label <text>]
 
       --port      TLS and plain HTTP on the same port (default 8443). HTTP/2 over TLS via ALPN, or h2c with prior knowledge.
       --listen    loopback (default), any (to test a phone on the same network), or one address.
@@ -20,12 +22,15 @@ const string usage = """
       --export-dir     Also save every /profile export there: <Profile>.cs, Latest/<Alias>.cs (builtin) and <Profile>.json.
       --export-format  standalone (default): a class to paste into a project. builtin: a BuiltInProfiles member and its alias.
       --export-client  Name the client instead of reading its User-Agent (Brave sends Chrome's).
+      --export-platform  Windows, MacOS, Linux, Android or IOS, instead of the User-Agent's (tools don't name one).
+      --export-version   The version, such as 8.24, instead of the User-Agent's major one.
       --export-label   Where the capture came from, for the builtin profile's documentation.
 
     Every request is answered with its JSON report; a WebSocket upgrade gets it as the first text message.
 
     Profile export: open https://localhost:<port>/capture in a browser to export it as a Chameleon.Net profile (C#).
-    /profiles lists every client seen and /profile/<id> exports one of them, such as an app on a phone.
+    /profiles lists every client seen and /profile/<id> exports one of them, such as an app on a phone. /profile/all exports everything
+    seen as one client's, for a tool that sends no User-Agent or changes it.
     """;
 
 var port = 8443;
@@ -65,6 +70,13 @@ for (var i = 0; i < args.Length; i++)
             break;
         case "--export-client" when i + 1 < args.Length:
             export = export with { Client = args[++i] };
+            break;
+        case "--export-platform" when i + 1 < args.Length && Enum.TryParse<ClientPlatform>(args[i + 1], ignoreCase: true, out var platform):
+            export = export with { Platform = platform };
+            i++;
+            break;
+        case "--export-version" when i + 1 < args.Length:
+            export = export with { Version = args[++i] };
             break;
         case "--export-label" when i + 1 < args.Length:
             export = export with { Label = args[++i] };

@@ -84,6 +84,9 @@ internal static class HpackStaticTable
         return 0;
     }
 
+    /// <returns>The last 1-based index whose name matches, or 0.</returns>
+    public static int LastIndexOfName(string name) => Array.FindLastIndex(Entries, entry => string.Equals(entry.Key, name, StringComparison.Ordinal)) + 1;
+
     /// <returns>The first 1-based index whose name matches, or 0.</returns>
     public static int IndexOfName(string name)
     {

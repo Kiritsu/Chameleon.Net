@@ -50,7 +50,7 @@ internal sealed partial class ConsistencyChecker(
 
     /// <summary>The built-in profile to compare headers and HTTP/2 details with, among those of the claimed family: the one sending this
     /// exact User-Agent first, then this sec-ch-ua (Brave's User-Agent is Chrome's, its brands aren't), then one the TLS matched, then
-    /// one named like the User-Agent's product (Edge's for an Edge User-Agent).</summary>
+    /// one named like the User-Agent's product (Edge's for an Edge User-Agent). Tools have nothing in common: only the one named counts.</summary>
     private KnownClient? Reference()
     {
         if (_userAgent is null)
@@ -60,7 +60,8 @@ internal sealed partial class ConsistencyChecker(
 
         var brands = request.Header("sec-ch-ua");
         return known.Clients
-            .Where(c => c.Family == _userAgent.Family)
+            .Where(c => c.Family == _userAgent.Family
+                && (c.Family != ClientFamily.Tool || string.Equals(c.Product, _userAgent.Product, StringComparison.OrdinalIgnoreCase)))
             .Select((client, index) => (Client: client, Index: index, Score:
                 (Sends(client, "user-agent", _userAgent.Raw) ? 8 : 0)
                 + (brands is not null && Sends(client, "sec-ch-ua", brands) ? 4 : 0)
@@ -101,7 +102,7 @@ internal sealed partial class ConsistencyChecker(
         {
             Add(Severity.High, "tls", "tls-family", client.TlsFamily == ClientFamily.Unknown
                 ? $"The User-Agent claims {_userAgent.Product}, but the ClientHello {client.TlsFamilyReason}."
-                : $"The User-Agent claims {_userAgent.Product} ({_userAgent.Family}), but the ClientHello is {client.TlsFamily}'s: {client.TlsFamilyReason}.");
+                : $"The User-Agent claims {_userAgent.Product} ({_userAgent.Family}), but the ClientHello is {(client.TlsFamily == ClientFamily.Tool ? "a tool" : client.TlsFamily)}'s: {client.TlsFamilyReason}.");
         }
         else if (ClaimsKnownStack && tlsMatches.Count == 0 && reference is not null)
         {
@@ -149,7 +150,15 @@ internal sealed partial class ConsistencyChecker(
     private void CheckHttp2(KnownClient? reference)
     {
         var http2 = connection.Http2!;
-        if (_userAgent is not null && known.Clients.Any(c => c.Family == _userAgent.Family) && client.Http2Family != _userAgent.Family)
+        if (reference?.Family == ClientFamily.Tool)
+        {
+            // A tool's preface changes with its version and build: another one than the profile's says nothing.
+            if (!http2Matches.Contains(reference))
+            {
+                return;
+            }
+        }
+        else if (_userAgent is not null && known.Clients.Any(c => c.Family == _userAgent.Family) && client.Http2Family != _userAgent.Family)
         {
             Add(Severity.High, "http2", "http2-family",
                 $"The User-Agent claims {_userAgent.Product}, but the HTTP/2 preface is {(client.Http2Family == ClientFamily.Unknown ? "no known client's" : $"{client.Http2Family}'s")}: " +
@@ -226,12 +235,13 @@ internal sealed partial class ConsistencyChecker(
     {
         var profile = reference.Profile;
         var http2 = request.Version == "2";
+        var headers = profile.Headers.Over(http2);
         var kinds = request.WebSocket ? [RequestKind.WebSocket] : Enum.GetValues<RequestKind>().Where(static k => k != RequestKind.WebSocket).ToArray();
         var orders = request.WebSocket
             ? [profile.WebSocket.HandshakeHeaderOrder]
-            : kinds.Select(profile.Headers.OrderFor).Distinct().ToList();
+            : kinds.Select(headers.OrderFor).Distinct().ToList();
 
-        if (profile.Headers.OrderMode == HeaderOrderMode.ProfileOrder)
+        if (headers.OrderMode == HeaderOrderMode.ProfileOrder)
         {
             var inversions = orders.Select(FirstInversion).ToList();
             if (inversions.All(static i => i is not null))
@@ -245,7 +255,7 @@ internal sealed partial class ConsistencyChecker(
         {
             var spellings = orders.SelectMany(static o => o).Distinct(StringComparer.Ordinal).ToList();
             var miscased = request.Headers
-                .Select(h => (Received: h.Name, Expected: ExpectedSpelling(h.Name, spellings, profile.Headers.Http1Casing)))
+                .Select(h => (Received: h.Name, Expected: ExpectedSpelling(h.Name, spellings, headers.Http1Casing)))
                 .Where(static h => h.Expected is not null && !string.Equals(h.Received, h.Expected, StringComparison.Ordinal))
                 .ToList();
             if (miscased.Count > 0)
@@ -256,7 +266,7 @@ internal sealed partial class ConsistencyChecker(
         }
 
         var required = kinds
-            .Select(k => profile.Headers.DefaultsFor(k, http2).Select(static h => h.Key.ToLowerInvariant()).ToHashSet())
+            .Select(k => headers.DefaultsFor(k, http2).Select(static h => h.Key.ToLowerInvariant()).ToHashSet())
             .Aggregate(static (a, b) => { a.IntersectWith(b); return a; });
         if (http2)
         {
@@ -269,7 +279,7 @@ internal sealed partial class ConsistencyChecker(
             Add(Severity.Medium, "http", "missing-headers", $"{reference.Name} always sends {string.Join(", ", missing)}; missing here.");
         }
 
-        var acceptEncodings = kinds.Select(k => profile.Headers.DefaultsFor(k, http2)
+        var acceptEncodings = kinds.Select(k => headers.DefaultsFor(k, http2)
             .FirstOrDefault(static h => h.Key.Equals("accept-encoding", StringComparison.OrdinalIgnoreCase)).Value).Distinct().ToList();
         var acceptEncoding = request.Header("accept-encoding");
         if (acceptEncodings is [{ } expectedEncoding] && acceptEncoding is not null && acceptEncoding != expectedEncoding)

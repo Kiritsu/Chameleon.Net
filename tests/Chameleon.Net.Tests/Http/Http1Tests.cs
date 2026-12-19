@@ -24,6 +24,16 @@ public sealed class Http1Tests
         Assert.Equal(["X-B", "X-A", "Host", "Accept-Encoding", "User-Agent"], ordered.Select(static h => h.Key));
     }
 
+    [Fact]
+    public void UnlistedHeadersGoWhereTheOrderPutsCallerHeaders()
+    {
+        var ordered = HeaderOrdering.Order(
+            [new("X-B", "b"), new("Content-Type", "text/plain"), new("Accept", "*/*"), new("X-A", "a"), new("Host", "h")],
+            ["Host", "Accept", HeaderProfile.CallerHeaders, "Content-Type"], HeaderCasing.AsSpecified);
+
+        Assert.Equal(["Host", "Accept", "X-B", "X-A", "Content-Type"], ordered.Select(static h => h.Key));
+    }
+
     [Theory]
     [InlineData(HeaderCasing.AsSpecified, "x-custom-header", "user-agent", "x-custom-header", "User-Agent")]
     [InlineData(HeaderCasing.TitleCase, "x-CUSTOM-header", "user-agent", "X-Custom-Header", "User-Agent")]

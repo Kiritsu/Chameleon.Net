@@ -1,6 +1,6 @@
 name: Profiles
 
-# Installs the latest browsers, captures each one with the Chameleon.Net Inspector, and adds every new version as a built-in
+# Installs the latest browsers and HTTP tools, captures each one with the Chameleon.Net Inspector, and adds every new version as a built-in
 # profile to one rolling pull request (profiles/pending) for a human to review and merge. See eng/profile-capture.
 on:
   schedule:
@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "Only these captures, as browser:os separated by commas (e.g. chrome:windows,firefox:linux). Empty: all."
+        description: "Only these captures, as browser:os or tool:os separated by commas (e.g. chrome:windows,curl:linux). Empty: all."
         type: string
         default: ""
 
@@ -81,9 +81,83 @@ jobs:
           path: artifacts/profile-capture
           if-no-files-found: ignore
 
+  capture-tool:
+    name: Capture ${{ matrix.tool }} (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # curl and .NET use each system's TLS library; the others bring OpenSSL or their own, so one system shows them all.
+        include:
+          - { tool: curl, os: windows, runner: windows-latest }
+          - { tool: curl, os: macos, runner: macos-latest }
+          - { tool: curl, os: linux, runner: ubuntu-latest }
+          - { tool: dotnet, os: windows, runner: windows-latest }
+          - { tool: dotnet, os: macos, runner: macos-latest }
+          - { tool: dotnet, os: linux, runner: ubuntu-latest }
+          - { tool: wget, os: linux, runner: ubuntu-latest }
+          - { tool: node-fetch, os: linux, runner: ubuntu-latest }
+          - { tool: node-https, os: linux, runner: ubuntu-latest }
+          - { tool: python-requests, os: linux, runner: ubuntu-latest, package: requests }
+          - { tool: python-httpx, os: linux, runner: ubuntu-latest, package: httpx }
+          - { tool: python-aiohttp, os: linux, runner: ubuntu-latest, package: aiohttp }
+          - { tool: go, os: linux, runner: ubuntu-latest }
+    steps:
+      - name: Select
+        id: select
+        shell: pwsh
+        env:
+          ONLY: ${{ inputs.only }}
+          CAPTURE: ${{ matrix.tool }}:${{ matrix.os }}
+        run: |
+          $selected = [string]::IsNullOrWhiteSpace($env:ONLY) -or (($env:ONLY -split ',').Trim() -contains $env:CAPTURE)
+          "run=$($selected.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/checkout@v7
+        if: steps.select.outputs.run == 'true'
+
+      - uses: actions/setup-dotnet@v6
+        if: steps.select.outputs.run == 'true'
+        with:
+          global-json-file: global.json
+
+      - uses: actions/setup-node@v7
+        if: steps.select.outputs.run == 'true' && startsWith(matrix.tool, 'node-')
+        with:
+          node-version: lts/*
+
+      - uses: actions/setup-python@v7
+        if: steps.select.outputs.run == 'true' && matrix.package
+        with:
+          python-version: 3.x
+
+      - name: Install ${{ matrix.package }}
+        if: steps.select.outputs.run == 'true' && matrix.package
+        run: python3 -m pip install ${{ matrix.package }}
+
+      - uses: actions/setup-go@v7
+        if: steps.select.outputs.run == 'true' && matrix.tool == 'go'
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Capture
+        if: steps.select.outputs.run == 'true'
+        timeout-minutes: 10
+        shell: pwsh
+        run: ./eng/profile-capture/CaptureTool.ps1 -Tool ${{ matrix.tool }} -OutputDirectory artifacts/profile-capture
+
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.select.outputs.run == 'true'
+        with:
+          name: profile-${{ matrix.tool }}-${{ matrix.os }}
+          path: artifacts/profile-capture
+          if-no-files-found: ignore
+
   propose:
     name: Propose new profiles
-    needs: capture
+    needs: [capture, capture-tool]
     # Some captures failing shouldn't hold back the others.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest

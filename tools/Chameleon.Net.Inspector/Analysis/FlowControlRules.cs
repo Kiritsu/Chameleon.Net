@@ -20,9 +20,7 @@ internal static class FlowControlRules
     public readonly record struct Verdict(bool Explained, int AtThreshold, IReadOnlyList<long> Increments);
 
     /// <summary>Bytes consumed before the connection is acknowledged, under this rule and the client's preface.</summary>
-    public static long Threshold(Http2Profile http2, Http2FlowControl rule) => rule == Http2FlowControl.Chromium
-        ? http2.ConnectionWindow / 2
-        : StreamWindow(http2) / 2;
+    public static long Threshold(Http2Profile http2, Http2FlowControl rule) => http2.AcknowledgementThresholds(rule).Connection;
 
     /// <summary>Judges the connection WINDOW_UPDATEs of these connections, in the order each one sent them. An increment past the threshold
     /// and its slack is explained by a stream the client reset since the previous one (its buffered bytes are acknowledged at once); one
@@ -68,10 +66,4 @@ internal static class FlowControlRules
 
         return new Verdict(explained, atThreshold, increments);
     }
-
-    /// <summary>SETTINGS_INITIAL_WINDOW_SIZE from the preface, or the protocol default.</summary>
-    private static long StreamWindow(Http2Profile http2) =>
-        http2.Preface.OfType<Http2SettingsFrame>().SelectMany(static frame => frame.Settings).LastOrDefault(static s => s.Id == 4) is { Id: 4 } setting
-            ? setting.Value
-            : 65535;
 }

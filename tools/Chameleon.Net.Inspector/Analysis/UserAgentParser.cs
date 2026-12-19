@@ -59,9 +59,10 @@ internal static partial class UserAgentParser
             return ("Safari", ClientFamily.Safari, safari);
         }
 
-        foreach (var tool in (string[])["curl", "Wget", "python-requests", "python-httpx", "aiohttp", "Go-http-client", "axios", "node-fetch", "undici", "Java", "Apache-HttpClient", "PostmanRuntime", "Dart"])
+        foreach (var tool in (string[])["curl", "Wget", "python-requests", "python-httpx", "aiohttp", "Go-http-client", "axios", "node-fetch", "node", "undici", "Java", "Apache-HttpClient", "PostmanRuntime", "Dart"])
         {
-            if (ua.StartsWith(tool, StringComparison.OrdinalIgnoreCase))
+            // aiohttp's comes second: "Python/3.14 aiohttp/3.14.1".
+            if (ua.StartsWith(tool, StringComparison.OrdinalIgnoreCase) || ua.Contains($" {tool}/", StringComparison.OrdinalIgnoreCase))
             {
                 return (tool, ClientFamily.Tool, Match(ua, tool));
             }

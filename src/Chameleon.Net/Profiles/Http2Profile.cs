@@ -19,6 +19,20 @@ public sealed record Http2Profile(
     /// <summary>The connection receive window the preface sets up: the initial 65,535 bytes plus its connection WINDOW_UPDATEs.</summary>
     public long ConnectionWindow => 65535 + Preface.OfType<Http2WindowUpdateFrame>().Sum(static frame => (long)frame.Increment);
 
+    /// <summary>SETTINGS_INITIAL_WINDOW_SIZE from the preface, or the protocol default.</summary>
+    internal long StreamWindow =>
+        Preface.OfType<Http2SettingsFrame>().SelectMany(static frame => frame.Settings).LastOrDefault(static s => s.Id == 4) is { Id: 4 } setting
+            ? setting.Value
+            : 65535;
+
+    /// <summary>Bytes consumed before a stream, and the connection, are acknowledged under a rule and this profile's windows.</summary>
+    internal (long Stream, long Connection) AcknowledgementThresholds(Http2FlowControl rule) => rule switch
+    {
+        Http2FlowControl.Chromium or Http2FlowControl.Nghttp2 => (StreamWindow / 2, ConnectionWindow / 2),
+        Http2FlowControl.Go => (4096, 4096),
+        _ => (StreamWindow / 2, StreamWindow / 2),
+    };
+
     public Http2HeadersPriority? PriorityFor(RequestKind kind) =>
         HeadersPriorityOverrides is not null && HeadersPriorityOverrides.TryGetValue(kind, out var priority) ? priority : HeadersPriority;
 }
@@ -40,10 +54,14 @@ public enum HpackIndexing
     /// content-length, etag, if-modified-since, if-none-match, location, age and set-cookie are literals without indexing; the whole
     /// static table is matched with values.</summary>
     Nghttp2,
+
+    /// <summary>Go's encoder (<c>golang.org/x/net/http2/hpack</c>): every field that fits the table is indexed incrementally, :path and
+    /// cookies included; the whole static table is matched with values, and a name alone by its last static entry, then its newest dynamic one.</summary>
+    Go,
 }
 
 /// <summary>Receive flow control: when consumed bytes are acknowledged with WINDOW_UPDATE, all of them at once. Streams are acknowledged
-/// against half their window (SETTINGS_INITIAL_WINDOW_SIZE) either way.</summary>
+/// against half their window (SETTINGS_INITIAL_WINDOW_SIZE), except by Go.</summary>
 public enum Http2FlowControl
 {
     /// <summary>OkHttp: a stream, and the connection, once half the stream window is consumed (its connection window is the same size).
@@ -55,6 +73,14 @@ public enum Http2FlowControl
     /// streams are acknowledged past 3 MiB); either one sooner if its last WINDOW_UPDATE (or its creation) was 5 seconds ago or more. Not
     /// a stream once the server ended it.</summary>
     Chromium,
+
+    /// <summary>nghttp2 (<c>nghttp2_should_send_window_update</c>), which curl uses: the connection at half its own window, so with curl's
+    /// 1000 MiB almost never. Not a stream once the server ended it.</summary>
+    Nghttp2,
+
+    /// <summary>Go (<c>golang.org/x/net/http2</c>'s <c>inflow</c>): a stream, and the connection, every time 4 KiB or more were consumed,
+    /// whatever the window. Reads return at most 32 KiB, as Go programs' usually do.</summary>
+    Go,
 }
 
 public abstract record Http2PrefaceFrame;
