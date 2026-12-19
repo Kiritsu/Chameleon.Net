@@ -17,7 +17,10 @@ public sealed class ChameleonOptions
     /// locally, <c>socks4a</c> leaves that to the proxy. SOCKS URIs without a port use 1080.
     /// <c>https</c> proxies are HTTP proxies reached over TLS, with the profile's ClientHello; <see cref="CertificateValidator"/> then checks the
     /// proxy's certificate as well, against the proxy's host name.
-    /// The TLS and HTTP fingerprints seen by the target are unchanged.</summary>
+    /// The TLS and HTTP fingerprints seen by the target are unchanged.
+    /// <para>Asked once per request, so an <see cref="IWebProxy"/> that rotates is followed; connections and TLS sessions are only reused
+    /// through the same proxy with the same credentials. <see cref="Http.ChameleonRequestOptions.Proxy"/> and
+    /// <see cref="WebSockets.ChameleonWebSocketOptions.Proxy"/> replace it for one request or WebSocket.</para></summary>
     public IWebProxy? Proxy { get; set; }
 
     /// <summary>TCP connect plus TLS handshake.</summary>

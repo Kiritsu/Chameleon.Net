@@ -11,7 +11,7 @@ namespace Microsoft.Extensions.DependencyInjection;
 /// <summary>Chameleon.Net for <c>IHttpClientFactory</c> and dependency injection.</summary>
 /// <remarks>Everything registered here shares one <see cref="TlsSessionCache"/> (unless the options set their own), so a WebSocket
 /// connection resumes the TLS session of earlier HTTP requests to the same host, as one OkHttpClient does for both. Tickets stay
-/// apart per profile and per certificate validator, so sharing never links different profiles. Logging uses the container's
+/// apart per profile, per proxy and per certificate validator, so sharing never links different profiles or proxies. Logging uses the container's
 /// <see cref="ILoggerFactory"/>.</remarks>
 public static class ChameleonServiceCollectionExtensions
 {

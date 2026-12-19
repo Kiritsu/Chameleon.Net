@@ -10,7 +10,7 @@ using Microsoft.Extensions.Logging;
 
 namespace Chameleon.Net.Http;
 
-/// <summary>Per origin: one shared HTTP/2 connection, or a stack of idle HTTP/1.1 connections. ALPN decides which one a new connection becomes.</summary>
+/// <summary>Per route (origin and proxy): one shared HTTP/2 connection, or a stack of idle HTTP/1.1 connections. ALPN decides which one a new connection becomes.</summary>
 internal sealed class ConnectionPool : IDisposable
 {
     /// <summary>OkHttp's ConnectionPool defaults. Servers usually drop idle connections sooner (60–75 s); a request that meets such a
@@ -29,7 +29,7 @@ internal sealed class ConnectionPool : IDisposable
     private readonly Lock _idleLock = new();
     private readonly List<Http1Connection> _idleHttp1 = [];
     private readonly List<Http2Connection> _retiredHttp2 = [];
-    private readonly ConcurrentDictionary<Origin, Http2Connection> _http2 = new();
+    private readonly ConcurrentDictionary<Route, Http2Connection> _http2 = new();
     private readonly Timer _cleanup;
     private readonly IProfileSelector _profileSelector;
     private readonly ITlsConnectionFactory _tlsConnectionFactory;
@@ -61,12 +61,12 @@ internal sealed class ConnectionPool : IDisposable
 
     /// <param name="http2PriorKnowledge">Cleartext only: speak HTTP/2 without negotiation (h2c).</param>
     /// <param name="replayable">False when the request body can't be sent again: a stale connection can't be retried away then.</param>
-    public async Task<IHttpConnection> RentAsync(Origin origin, bool http2PriorKnowledge, bool replayable, CancellationToken cancellationToken)
+    public async Task<IHttpConnection> RentAsync(Route route, bool http2PriorKnowledge, bool replayable, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var secure = HttpUris.IsSecure(origin.Scheme);
+        var secure = HttpUris.IsSecure(route.Origin.Scheme);
 
-        if ((secure || http2PriorKnowledge) && _http2.TryGetValue(origin, out var shared))
+        if ((secure || http2PriorKnowledge) && _http2.TryGetValue(route, out var shared))
         {
             if (shared.IsReusable)
             {
@@ -74,19 +74,19 @@ internal sealed class ConnectionPool : IDisposable
             }
 
             // Going away: in-flight streams finish on their own, new ones go elsewhere; cleanup closes it once idle.
-            _http2.TryRemove(new KeyValuePair<Origin, Http2Connection>(origin, shared));
+            _http2.TryRemove(new KeyValuePair<Route, Http2Connection>(route, shared));
             lock (_idleLock)
             {
                 _retiredHttp2.Add(shared);
             }
         }
 
-        if (!http2PriorKnowledge && TakeIdle(origin, replayable ? null : HealthyIdle) is { } idle)
+        if (!http2PriorKnowledge && TakeIdle(route, replayable ? null : HealthyIdle) is { } idle)
         {
             return idle;
         }
 
-        return await ConnectAsync(origin, _profileSelector.SelectForConnection(origin), secure, http2PriorKnowledge, cancellationToken).ConfigureAwait(false);
+        return await ConnectAsync(route, _profileSelector.SelectForConnection(route.Origin), secure, http2PriorKnowledge, cancellationToken).ConfigureAwait(false);
     }
 
     public void Dispose()
@@ -112,7 +112,7 @@ internal sealed class ConnectionPool : IDisposable
 
     /// <summary>Most recently used first, like OkHttp.</summary>
     /// <param name="maxIdle">Skip (but keep) connections idle for this long or more.</param>
-    private Http1Connection? TakeIdle(Origin origin, TimeSpan? maxIdle)
+    private Http1Connection? TakeIdle(Route route, TimeSpan? maxIdle)
     {
         List<Http1Connection> broken = [];
         Http1Connection? found = null;
@@ -121,7 +121,7 @@ internal sealed class ConnectionPool : IDisposable
             for (var i = _idleHttp1.Count - 1; i >= 0 && found is null; i--)
             {
                 var candidate = _idleHttp1[i];
-                if (candidate.Origin != origin || candidate.IdleTime >= maxIdle)
+                if (candidate.Route != route || candidate.IdleTime >= maxIdle)
                 {
                     continue;
                 }
@@ -188,11 +188,11 @@ internal sealed class ConnectionPool : IDisposable
                 evicted.Add(retired);
             }
 
-            foreach (var (origin, connection) in _http2)
+            foreach (var (route, connection) in _http2)
             {
                 if (connection.IsClosed || connection.TryRetire(KeepAlive))
                 {
-                    _http2.TryRemove(new KeyValuePair<Origin, Http2Connection>(origin, connection));
+                    _http2.TryRemove(new KeyValuePair<Route, Http2Connection>(route, connection));
                     evicted.Add(connection);
                 }
             }
@@ -211,7 +211,7 @@ internal sealed class ConnectionPool : IDisposable
                         excess--;
                         break;
                     case Http2Connection http2 when http2.TryRetire(TimeSpan.Zero):
-                        _http2.TryRemove(new KeyValuePair<Origin, Http2Connection>(http2.Origin, http2));
+                        _http2.TryRemove(new KeyValuePair<Route, Http2Connection>(http2.Route, http2));
                         evicted.Add(http2);
                         excess--;
                         break;
@@ -225,14 +225,14 @@ internal sealed class ConnectionPool : IDisposable
         }
     }
 
-    private async Task<IHttpConnection> ConnectAsync(Origin origin, ClientProfile profile, bool secure, bool http2PriorKnowledge, CancellationToken cancellationToken)
+    private async Task<IHttpConnection> ConnectAsync(Route route, ClientProfile profile, bool secure, bool http2PriorKnowledge, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(_connectTimeout);
 
-        var target = new UriBuilder(origin.Scheme, origin.Host, origin.Port).Uri;
-        var forwardProxy = secure || http2PriorKnowledge ? null : _routing.ForwardProxyFor(target, profile);
-        var transport = _routing.For(target, profile);
+        var origin = route.Origin;
+        var forwardProxy = secure || http2PriorKnowledge ? null : _routing.ForwardProxyFor(route.Proxy, profile);
+        var transport = _routing.TransportThrough(route.Proxy, profile);
         Stream? stream = null;
         try
         {
@@ -255,8 +255,8 @@ internal sealed class ConnectionPool : IDisposable
 
             IHttpConnection connection = protocol switch
             {
-                "h2" => Share(origin, await Http2Connection.OpenAsync(origin, profile, stream, _logger, timeout.Token).ConfigureAwait(false)),
-                null or "http/1.1" => new Http1Connection(origin, profile, stream, Release, forwardProxy),
+                "h2" => Share(route, await Http2Connection.OpenAsync(route, profile, stream, _logger, timeout.Token).ConfigureAwait(false)),
+                null or "http/1.1" => new Http1Connection(route, profile, stream, Release, forwardProxy),
                 _ => throw new HttpRequestException(HttpRequestError.SecureConnectionError, $"{origin.Host} negotiated unsupported protocol '{protocol}'."),
             };
             Log.Connected(_logger, origin.Host, origin.Port, profile.Identity.Name, protocol ?? "http/1.1", resumed);
@@ -298,10 +298,10 @@ internal sealed class ConnectionPool : IDisposable
     }
 
     /// <summary>Two requests may race to connect; the first HTTP/2 connection wins and the other is closed.</summary>
-    private Http2Connection Share(Origin origin, Http2Connection connection)
+    private Http2Connection Share(Route route, Http2Connection connection)
     {
         Http2Connection? replaced = null;
-        var shared = _http2.AddOrUpdate(origin, connection, (_, existing) =>
+        var shared = _http2.AddOrUpdate(route, connection, (_, existing) =>
         {
             if (existing.IsReusable)
             {

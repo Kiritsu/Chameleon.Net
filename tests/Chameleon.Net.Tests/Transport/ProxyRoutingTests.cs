@@ -23,7 +23,7 @@ public sealed class ProxyRoutingTests
         var toProxy = new RefusingTransport();
         var routing = new ProxyRouting(toProxy, new FixedProxy(new Uri(proxyUri)), new BouncyCastleTlsConnectionFactory());
 
-        var transport = routing.For(new Uri("https://127.0.0.1/"), BuiltInProfiles.OkHttp4Android13);
+        var transport = routing.TransportThrough(routing.Resolve(new Uri("https://127.0.0.1/"), null), BuiltInProfiles.OkHttp4Android13);
         await Assert.ThrowsAsync<SocketException>(() => transport.ConnectAsync(new DnsEndPoint("127.0.0.1", 443), CancellationToken));
 
         Assert.Equal(new DnsEndPoint("proxy.example", expectedPort), toProxy.Contacted);
@@ -39,9 +39,9 @@ public sealed class ProxyRoutingTests
         var profile = BuiltInProfiles.Chromium152Windows;
         var routing = new ProxyRouting(new RefusingTransport(), new FixedProxy(new Uri(proxyUri)), tls);
 
-        var tunnel = routing.For(new Uri("https://target.example/"), profile);
+        var tunnel = routing.TransportThrough(routing.Resolve(new Uri("https://target.example/"), null), profile);
         await Assert.ThrowsAsync<SocketException>(() => tunnel.ConnectAsync(new DnsEndPoint("target.example", 443), CancellationToken));
-        var forward = routing.ForwardProxyFor(new Uri("http://target.example/"), profile);
+        var forward = routing.ForwardProxyFor(routing.Resolve(new Uri("http://target.example/"), null), profile);
         Assert.NotNull(forward);
         await Assert.ThrowsAsync<SocketException>(() => forward.Transport.ConnectAsync(forward.Endpoint, CancellationToken));
 
@@ -52,6 +52,26 @@ public sealed class ProxyRoutingTests
             Assert.Equal(profile.Tls.CipherSuites, request.Profile.CipherSuites);
             Assert.Equal(["http/1.1"], Assert.Single(request.Profile.Extensions.OfType<AlpnExtension>()).Protocols);
         });
+    }
+
+    /// <summary>What decides whether connections and TLS sessions are shared: the proxy itself, not the object that named it.</summary>
+    [Fact]
+    public void ProxiesAreTheSameWhenAddressAndCredentialsAre()
+    {
+        var target = new Uri("https://target.example/");
+        var routing = new ProxyRouting(new RefusingTransport(), null, new RecordingTlsConnectionFactory());
+        ProxyServer? Resolve(string uri, NetworkCredential? credentials = null) => routing.Resolve(target, new WebProxy(uri) { Credentials = credentials });
+
+        var proxy = Resolve("http://user:p%40ss@proxy.example:8080");
+
+        Assert.Equal(proxy, Resolve("HTTP://user:p%40ss@PROXY.example:8080"));
+        Assert.Equal(proxy, Resolve("http://proxy.example:8080", new NetworkCredential("user", "p@ss")));
+        Assert.NotEqual(proxy, Resolve("http://other:p%40ss@proxy.example:8080"));
+        Assert.NotEqual(proxy, Resolve("http://user:other@proxy.example:8080"));
+        Assert.NotEqual(proxy, Resolve("http://proxy.example:8080"));
+        Assert.NotEqual(proxy, Resolve("http://user:p%40ss@proxy.example:8081"));
+        Assert.NotEqual(proxy, Resolve("https://user:p%40ss@proxy.example:8080"));
+        Assert.Equal("http://proxy.example:8080", proxy?.ToString());
     }
 
     private sealed class RecordingTlsConnectionFactory : ITlsConnectionFactory

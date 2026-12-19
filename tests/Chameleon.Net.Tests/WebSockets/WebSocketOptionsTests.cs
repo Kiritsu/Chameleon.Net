@@ -72,6 +72,23 @@ public sealed class WebSocketOptionsTests
     }
 
     [Fact]
+    public async Task AConnectionCanUseItsOwnProxy()
+    {
+        await using var first = new LoopbackWebSocketServer();
+        await using var second = new LoopbackWebSocketServer();
+        await using var configured = new LoopbackProxy(ProxyKind.HttpConnect);
+        await using var own = new LoopbackProxy(ProxyKind.Socks5);
+        var connector = new ChameleonWebSocketConnector(new ChameleonOptions { Proxy = new FixedProxy(configured.Uri()) });
+
+        using var proxied = await connector.ConnectAsync(first.Uri, Profile, new ChameleonWebSocketOptions { Proxy = new FixedProxy(own.Uri()) }, CancellationToken);
+        using var direct = await connector.ConnectAsync(second.Uri, Profile, new ChameleonWebSocketOptions { Proxy = new WebProxy() }, CancellationToken);
+
+        Assert.EndsWith($"target=127.0.0.1:{first.Port}", Assert.Single(own.Handshakes), StringComparison.Ordinal);
+        Assert.StartsWith("GET /chat?room=1 HTTP/1.1", await second.RequestHead, StringComparison.Ordinal);
+        Assert.Empty(configured.Handshakes);
+    }
+
+    [Fact]
     public async Task ConnectsThroughASocks5Proxy()
     {
         await using var server = new LoopbackWebSocketServer();
