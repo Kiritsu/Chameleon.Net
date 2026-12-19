@@ -45,18 +45,23 @@ internal sealed class KnownClients
         "Firefox" => ClientFamily.Firefox,
         "Safari" => ClientFamily.Safari,
         "OkHttp" => ClientFamily.OkHttp,
+        "Curl" or "Wget" or "DotNet" or "NodeFetch" or "NodeHttps" or "PythonRequests" or "PythonHttpx" or "PythonAiohttp" or "Go" => ClientFamily.Tool,
         _ => ClientFamily.Unknown,
     };
 
-    /// <summary>JA4's sorted cipher and extension sets plus signature algorithms, leaving out what changes between connections of one client:
-    /// SNI, ALPN and ALPS (per target and offer: Chrome's WebSocket connections offer http/1.1 alone, so no ALPS), padding (sized to
-    /// the hello), pre_shared_key and early_data (resumption).</summary>
+    /// <summary>Extensions that come and go between connections of one client: SNI, ALPN and ALPS (per target and offer: Chrome's WebSocket
+    /// connections offer http/1.1 alone, so no ALPS), padding (sized to the hello), pre_shared_key and early_data (resumption).</summary>
+    public static readonly IReadOnlySet<ushort> VariableExtensions = new HashSet<ushort>
+    {
+        ClientHelloDetails.ServerNameType, ClientHelloDetails.AlpnType, ClientHelloDetails.PaddingType, ClientHelloDetails.PreSharedKeyType,
+        ClientHelloDetails.EarlyDataType, 17513, 17613,
+    };
+
+    /// <summary>JA4's sorted cipher and extension sets plus signature algorithms, without the <see cref="VariableExtensions"/>.</summary>
     public static string TlsKey(ClientHelloDetails hello)
     {
-        ushort[] variable = [ClientHelloDetails.ServerNameType, ClientHelloDetails.AlpnType, ClientHelloDetails.PaddingType,
-            ClientHelloDetails.PreSharedKeyType, ClientHelloDetails.EarlyDataType, 17513, 17613];
         var ciphers = hello.CipherSuites.Where(static c => !TlsNames.IsGrease(c)).Order();
-        var extensions = hello.ExtensionTypes.Where(e => !TlsNames.IsGrease(e) && !variable.Contains(e)).Order();
+        var extensions = hello.ExtensionTypes.Where(e => !TlsNames.IsGrease(e) && !VariableExtensions.Contains(e)).Order();
         var signatures = hello.SignatureAlgorithms.Where(static s => !TlsNames.IsGrease(s));
         return $"{string.Join(',', ciphers)}_{string.Join(',', extensions)}_{string.Join(',', signatures)}";
     }
@@ -119,4 +124,8 @@ internal sealed class KnownClients
 internal sealed record KnownClient(ClientProfile Profile, ClientFamily Family, string TlsKey, string Akamai)
 {
     public string Name => Profile.Identity.Name;
+
+    /// <summary>What its own User-Agent calls it, or null when it sends none (.NET's HttpClient).</summary>
+    public string? Product { get; } = UserAgentParser.Parse(Profile.Headers.DefaultsFor(RequestKind.Fetch, http2: true)
+        .FirstOrDefault(static h => h.Key.Equals("user-agent", StringComparison.OrdinalIgnoreCase)).Value)?.Product;
 }

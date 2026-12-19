@@ -1,7 +1,7 @@
 #Requires -Version 7.4
 <#
 .SYNOPSIS
-    Adds every new browser version that Capture.ps1 exported to one rolling pull request.
+    Adds every new client version that Capture.ps1 (browsers) and CaptureTool.ps1 (tools) exported to one rolling pull request.
 
 .DESCRIPTION
     All proposals go to a single branch, -Branch (profiles/pending), and a single pull request. While that pull request is
@@ -82,13 +82,13 @@ function Get-ProfileDiff([string] $Previous, [string] $Property, [string] $NewFi
 
 function New-PullRequestHeader {
     $lines = [Collections.Generic.List[string]]::new()
-    $lines.Add('Automated captures of new browser versions with the Chameleon.Net Inspector. Each run of the Profiles workflow adds')
+    $lines.Add('Automated captures of new browser and tool versions with the Chameleon.Net Inspector. Each run of the Profiles workflow adds')
     $lines.Add('its new versions to this pull request, one section and one commit per profile, so there is a single pull request to')
     $lines.Add('review and merge however many runs it stays open. Every profile here passed the build and offline tests when it was')
     $lines.Add('added.')
     $lines.Add('')
     $lines.Add('### Review')
-    $lines.Add('- [ ] The User-Agents and client hints are the real browsers'', with no automation or headless tells.')
+    $lines.Add('- [ ] The User-Agents and client hints are the real clients'', with no automation or headless tells.')
     $lines.Add('- [ ] TLS and HTTP/2 changes from the previous versions are expected (check against tls.peet.ws from a real install if in doubt).')
     $lines.Add('- [ ] Nothing important is missing from the capture notes.')
     $lines.Add('- [ ] Optional: golden tests with the expected JA4 and Akamai, and the README''s profile list.')
@@ -98,6 +98,9 @@ function New-PullRequestHeader {
 function New-ProfileSection($Metadata, [string] $Previous, [string] $Diff) {
     $run = $env:GITHUB_RUN_ID ? "[workflow run]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID)" : 'a local run'
     $ja3 = $Metadata.extensionShuffle ? 'changes per connection (extension shuffle)' : "``$($Metadata.ja3Hash)``"
+    # Some tools send no User-Agent, or only speak HTTP/1.1.
+    $userAgent = $Metadata.userAgent ? "``$($Metadata.userAgent)``" : 'none'
+    $akamai = $Metadata.akamai ? "``$($Metadata.akamai)``" : 'none (no HTTP/2)'
     $lines = [Collections.Generic.List[string]]::new()
     # Starts with a blank line: "---" right under the previous text would make it a heading.
     $lines.Add('')
@@ -111,10 +114,10 @@ function New-ProfileSection($Metadata, [string] $Previous, [string] $Diff) {
     $lines.Add('|---|---|')
     $lines.Add("| Profile | ``BuiltInProfiles.$($Metadata.property)`` (``$($Metadata.name)``) |")
     $lines.Add("| Alias | ``BuiltInProfiles.$($Metadata.alias)`` → ``$($Metadata.property)``$($Previous ? " (was ``$Previous``)" : ' (new)') |")
-    $lines.Add("| User-Agent | ``$($Metadata.userAgent)`` |")
+    $lines.Add("| User-Agent | $userAgent |")
     $lines.Add("| JA4 | ``$($Metadata.ja4)`` |")
     $lines.Add("| JA3 | $ja3 |")
-    $lines.Add("| Akamai | ``$($Metadata.akamai)`` |")
+    $lines.Add("| Akamai | $akamai |")
     $lines.Add("| Inspector verdict | $($Metadata.verdict) |")
 
     if ($Metadata.findings.Count -gt 0) {
@@ -151,7 +154,7 @@ if ($exports.Count -eq 0) {
 Invoke-Native git @('fetch', '-q', 'origin', $BaseBranch)
 $pullRequest = $null
 if (-not $DryRun) {
-    Invoke-Native gh @('label', 'create', 'profile', '--description', 'Automated browser profile capture', '--color', '0E8A16', '--force')
+    Invoke-Native gh @('label', 'create', 'profile', '--description', 'Automated profile capture', '--color', '0E8A16', '--force')
 
     $open = @(& gh pr list --head $Branch --base $BaseBranch --state open --limit 1 --json 'number,body' | ConvertFrom-Json)
     if ($LASTEXITCODE -ne 0) {

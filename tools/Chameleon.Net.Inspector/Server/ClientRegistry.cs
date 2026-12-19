@@ -50,6 +50,20 @@ internal sealed class ClientRegistry
         }
     }
 
+    /// <summary>Everything seen, as one client's: for a scripted capture, where a single client ran but its requests can't be told by
+    /// User-Agent (Go's changes with the protocol, .NET sends none, and a refused certificate leaves a ClientHello alone). Null before any.</summary>
+    public ClientSnapshot? Merged()
+    {
+        var clients = Snapshot();
+        if (clients.Count == 0)
+        {
+            return null;
+        }
+
+        var observations = clients.SelectMany(static c => c.Observations).OrderBy(static o => o.Connection.Id).ToList();
+        return new ClientSnapshot(0, clients[0].Address, observations.Select(static o => o.Request?.Header("user-agent")).FirstOrDefault(static ua => ua is not null), observations);
+    }
+
     public ClientSnapshot? Find(int id) => Snapshot().FirstOrDefault(c => c.Id == id);
 
     public ClientSnapshot? Find(IPAddress address, string? userAgent) =>

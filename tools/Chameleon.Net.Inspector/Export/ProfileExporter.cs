@@ -27,6 +27,10 @@ internal static class ProfileExporter
         "sec-websocket-key", "sec-websocket-version", "sec-websocket-extensions", "sec-websocket-protocol",
     };
 
+    /// <summary>Headers a scripted capture adds to some requests as their caller would, <c>X-Capture-B</c> then <c>X-Capture-A</c>: they
+    /// show where the client puts headers it doesn't know, and whether it sorts them.</summary>
+    private const string CallerHeaderPrefix = "x-capture-";
+
     private static readonly int[] BoringSslEchPayloadLengths = [144, 176, 208, 240];
 
     private sealed record Seen(ConnectionCapture Connection, RequestCapture Request, RequestKind Kind)
@@ -34,9 +38,9 @@ internal static class ProfileExporter
         public bool Http2 => Request.Version == "2";
     }
 
-    /// <param name="product">Names the client instead of its User-Agent: Brave's is identical to Chrome's.</param>
+    /// <param name="settings">Names the client instead of its User-Agent: Brave's is identical to Chrome's, and tools say little.</param>
     /// <exception cref="InvalidOperationException">Nothing from this client went over TLS.</exception>
-    public static ExportedProfile Export(ClientSnapshot client, string? product = null)
+    public static ExportedProfile Export(ClientSnapshot client, ExportSettings? settings = null)
     {
         var tlsConnections = client.Observations.Select(static o => o.Connection).Where(static c => c.Hello is not null).Distinct().ToList();
         if (tlsConnections.Count == 0)
@@ -59,7 +63,7 @@ internal static class ProfileExporter
         var (http2, akamai) = ExportHttp2(client.Observations, requests, notes);
         var headers = ExportHeaders(requests, spellings, userAgent, notes);
         var webSocket = ExportWebSocket(requests, tls, notes);
-        var identity = Identity(userAgent, product);
+        var identity = Identity(userAgent, settings);
         return new ExportedProfile(
             new ClientProfile(identity, tls, http2, headers, webSocket),
             PascalCase($"{identity.ClientFamily}_{identity.Version}") + identity.Platform,
@@ -199,8 +203,19 @@ internal static class ProfileExporter
 
         var http2 = new Http2Profile(capture.Preface, pseudo, basePriority, overrides.Count == 0 ? null : overrides, (uint)capture.FirstStreamId,
             ExportHpack(observations, requests, notes));
+        var streamUpdate = observations.Select(static o => o.Connection).Distinct().SelectMany(StreamUpdatesBeforeData).FirstOrDefault();
+        if (streamUpdate > 0)
+        {
+            notes.Add($"Each stream opens with a WINDOW_UPDATE of {streamUpdate}, before any response data: a profile can't reproduce that.");
+        }
+
         return (http2 with { FlowControl = ExportFlowControl(observations, http2, notes) }, capture.Akamai);
     }
+
+    /// <summary>Stream WINDOW_UPDATEs sent before the server sent that stream anything, so not to acknowledge data (curl enlarges each
+    /// stream's window that way).</summary>
+    private static IEnumerable<long> StreamUpdatesBeforeData(ConnectionCapture connection) =>
+        connection.Http2Events().Where(static e => e is { Type: "WINDOW_UPDATE", StreamId: > 0, StreamDataSent: null or 0 }).Select(static e => e.Value ?? 0);
 
     /// <summary>The rule every connection WINDOW_UPDATE follows, once one of them was for crossing its threshold. The capture page's
     /// downloads overflow every browser's connection window; other clients may not have received enough to send one.</summary>
@@ -211,6 +226,19 @@ internal static class ProfileExporter
         var increments = verdicts[0].Verdict.Increments;
         if (increments.Count == 0)
         {
+            // Silence past a rule's threshold rules it out. nghttp2's is the only one that fits its window being huge.
+            var downloaded = observations.Where(static o => o.Request?.Version == "2")
+                .GroupBy(static o => o.Connection)
+                .Select(static g => g.Sum(static o => (long)(InspectorServer.CaptureBytesRequested(o.Request!.Path) ?? 0)))
+                .DefaultIfEmpty().Max();
+            if (http2.Hpack?.Indexing == HpackIndexing.Nghttp2 && downloaded > FlowControlRules.Threshold(http2, Http2FlowControl.OkHttp)
+                && downloaded <= FlowControlRules.Threshold(http2, Http2FlowControl.Nghttp2))
+            {
+                notes.Add($"No connection WINDOW_UPDATE after {downloaded >> 20} MB: nghttp2's flow control, whose threshold is " +
+                    $"{FlowControlRules.Threshold(http2, Http2FlowControl.Nghttp2) >> 20} MB here.");
+                return Http2FlowControl.Nghttp2;
+            }
+
             notes.Add("No connection WINDOW_UPDATE was seen: when the client acknowledges the connection window is unknown (OkHttp's way).");
             return null;
         }
@@ -260,7 +288,7 @@ internal static class ProfileExporter
         if (indexing is null)
         {
             var difference = replayed.SelectMany(static r => r[HpackIndexing.OkHttp]).First();
-            notes.Add($"The HPACK encoding follows neither OkHttp's nor nghttp2's rules (OkHttp's kept): '{difference.Name}' was {difference.Actual}, OkHttp's rules give {difference.Expected}.");
+            notes.Add($"The HPACK encoding follows none of the known rules (OkHttp's kept): '{difference.Name}' was {difference.Actual}, OkHttp's rules give {difference.Expected}.");
         }
 
         // Written even when it says what the defaults say: a profile with Hpack set was checked against its client's header blocks.
@@ -270,7 +298,77 @@ internal static class ProfileExporter
     private static Http2HeadersPriority? Priority(PriorityReport? priority) =>
         priority is null ? null : new Http2HeadersPriority((uint)priority.DependsOn, (byte)(priority.Weight - 1), priority.Exclusive);
 
+    /// <summary>One header profile for both protocols or, when the client's requests of the same kind disagree between them, one for HTTP/2
+    /// whose <see cref="HeaderProfile.Http1"/> is HTTP/1.1's.</summary>
     private static HeaderProfile ExportHeaders(List<Seen> requests, Dictionary<string, string> spellings, UserAgentReport? userAgent, List<string> notes)
+    {
+        if (requests.Any(static r => r.Request.Headers.Where(static h => IsCallerHeader(h.Name)).Select(static h => h.Name.ToLowerInvariant()) is var names
+            && !names.SequenceEqual(names.OrderDescending(StringComparer.Ordinal))))
+        {
+            notes.Add("The client doesn't keep the order of the headers its caller adds (it sorts or shuffles them); a profile does.");
+        }
+
+        if (ProtocolDifference(requests) is not { } difference)
+        {
+            return ExportHeaderProfile(requests, spellings, userAgent, notes);
+        }
+
+        notes.Add($"HTTP/1.1 requests have a header profile of their own: {difference}.");
+        // WebSocket handshakes are HTTP/1.1 requests.
+        var http1 = ExportHeaderProfile([.. requests.Where(static r => !r.Http2)], spellings, userAgent, []);
+        return ExportHeaderProfile([.. requests.Where(static r => r.Http2)], spellings, userAgent, []) with { Http1 = http1 };
+    }
+
+    /// <summary>Where the client's HTTP/1.1 and HTTP/2 requests can't come from one header profile: a header whose values over one are never
+    /// sent over the other, or two headers in the opposite order in requests of one kind. A value both sent depends on something else:
+    /// the kind of request, or a setting that changed during the capture (Edge adopts the user's languages a while after starting).</summary>
+    private static string? ProtocolDifference(List<Seen> requests)
+    {
+        var headers = requests.Where(static r => r.Kind != RequestKind.WebSocket)
+            .SelectMany(static r => r.Request.Headers.Select(h => (Name: h.Name.ToLowerInvariant(), h.Value, r.Http2)))
+            .Where(static h => !NotDefaults.Contains(h.Name) && !IsContextual(h.Name) && !IsCallerHeader(h.Name));
+        foreach (var header in headers.GroupBy(static h => h.Name))
+        {
+            var http1Values = header.Where(static h => !h.Http2).Select(static h => h.Value).ToHashSet();
+            var http2Values = header.Where(static h => h.Http2).Select(static h => h.Value).ToHashSet();
+            if (http1Values.Count > 0 && http2Values.Count > 0 && !http1Values.Overlaps(http2Values))
+            {
+                return $"{header.Key} is '{http1Values.First()}' there and '{http2Values.First()}' over HTTP/2";
+            }
+        }
+
+        foreach (var kind in requests.Where(static r => r.Kind != RequestKind.WebSocket).GroupBy(static r => r.Kind))
+        {
+            var http1 = kind.Where(static r => !r.Http2).ToList();
+            var http2 = kind.Where(static r => r.Http2).ToList();
+            if (http1.Count == 0 || http2.Count == 0)
+            {
+                continue;
+            }
+
+            var order = Merge(http1.Select(static r => Names(r.Request)));
+            foreach (var (first, second) in http2.Select(static r => Names(r.Request)).SelectMany(static names => names.Zip(names.Skip(1))))
+            {
+                var (before, after) = (IndexOf(order, first), IndexOf(order, second));
+                if (before >= 0 && after >= 0 && before > after)
+                {
+                    return $"{second} comes before {first} there, after it over HTTP/2";
+                }
+            }
+        }
+
+        return null;
+
+        static int IndexOf(List<string> order, string name) => order.FindIndex(n => n.Equals(name, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>A request's header names in order, with <see cref="HeaderProfile.CallerHeaders"/> where the capture's own headers are.</summary>
+    private static List<string> Names(RequestCapture request) =>
+        [.. request.Headers.Select(static h => IsCallerHeader(h.Name) ? HeaderProfile.CallerHeaders : h.Name).Distinct(StringComparer.OrdinalIgnoreCase)];
+
+    private static bool IsCallerHeader(string name) => name.StartsWith(CallerHeaderPrefix, StringComparison.OrdinalIgnoreCase);
+
+    private static HeaderProfile ExportHeaderProfile(List<Seen> requests, Dictionary<string, string> spellings, UserAgentReport? userAgent, List<string> notes)
     {
         var byKind = requests.GroupBy(static r => r.Kind).ToDictionary(static g => g.Key, static g => g.ToList());
         var http = byKind.Where(static k => k.Key != RequestKind.WebSocket).ToDictionary(static k => k.Key, static k => k.Value);
@@ -280,7 +378,7 @@ internal static class ProfileExporter
             return new HeaderProfile([], new Dictionary<RequestKind, IReadOnlyList<string>>(), HeaderCasing.AsSpecified, new Dictionary<string, string>());
         }
 
-        var orders = http.ToDictionary(static k => k.Key, k => Merge(k.Value.Select(r => r.Request.Headers.Select(h => Spell(h.Name, spellings)).ToList())));
+        var orders = http.ToDictionary(static k => k.Key, k => Merge(k.Value.Select(r => Names(r.Request).Select(name => Spell(name, spellings)).ToList())));
         var baseKind = http.ContainsKey(RequestKind.Fetch) ? RequestKind.Fetch : http.Keys.First();
         var baseOrder = orders[baseKind];
         var orderOverrides = orders
@@ -311,11 +409,11 @@ internal static class ProfileExporter
 
             compared = true;
             http2Only.AddRange(seen.Where(static r => r.Http2).SelectMany(static r => r.Request.Headers.Select(static h => h.Name))
-                .Where(name => !overHttp1.Contains(name) && !NotDefaults.Contains(name) && !IsContextual(name))
+                .Where(name => !overHttp1.Contains(name) && !NotDefaults.Contains(name) && !IsContextual(name) && !IsCallerHeader(name))
                 .Select(name => Spell(name, spellings)));
         }
 
-        if (!compared)
+        if (!compared && requests.Any(static r => r.Http2))
         {
             notes.Add("No request kind was seen over both HTTP/1.1 and HTTP/2, so headers sent only over HTTP/2 (Chrome's priority) can't be told apart.");
         }
@@ -344,20 +442,22 @@ internal static class ProfileExporter
     private static WebSocketProfile ExportWebSocket(List<Seen> requests, TlsProfile tls, List<string> notes)
     {
         var handshake = requests.FirstOrDefault(static r => r.Kind == RequestKind.WebSocket);
+        var offered = tls.Extensions.OfType<AlpnExtension>().FirstOrDefault()?.Protocols ?? [];
         if (handshake is null)
         {
             notes.Add("No WebSocket handshake was seen: its header order is a generic guess.");
             return new WebSocketProfile(
                 ["Host", "Connection", "Upgrade", "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Extensions", "User-Agent", "Cookie"],
-                null);
+                null,
+                // Without it, the handshake would offer the profile's h2 and couldn't start over HTTP/1.1.
+                offered.Contains("h2") ? ["http/1.1"] : null);
         }
 
         var alpn = handshake.Connection.Hello?.Alpn;
-        var tlsAlpn = tls.Extensions.OfType<AlpnExtension>().FirstOrDefault()?.Protocols ?? [];
         return new WebSocketProfile(
-            [.. handshake.Request.Headers.Select(static h => h.Name)],
+            Names(handshake.Request),
             handshake.Request.Header("sec-websocket-extensions"),
-            alpn is not null && !alpn.SequenceEqual(tlsAlpn) ? alpn : null);
+            alpn is not null && !alpn.SequenceEqual(offered) ? alpn : null);
     }
 
     /// <summary>The headers a client adds by itself for one kind of request, from the first request of that kind (HTTP/2 first),
@@ -369,7 +469,7 @@ internal static class ProfileExporter
         {
             foreach (var header in request.Headers)
             {
-                if (!NotDefaults.Contains(header.Name) && !(webSocket && header.Name.Equals("connection", StringComparison.OrdinalIgnoreCase)))
+                if (!NotDefaults.Contains(header.Name) && !IsCallerHeader(header.Name) && !(webSocket && header.Name.Equals("connection", StringComparison.OrdinalIgnoreCase)))
                 {
                     defaults.TryAdd(Spell(header.Name, spellings), header.Value);
                 }
@@ -422,6 +522,11 @@ internal static class ProfileExporter
 
     private static string Spell(string name, Dictionary<string, string> spellings)
     {
+        if (name == HeaderProfile.CallerHeaders)
+        {
+            return name;
+        }
+
         if (spellings.TryGetValue(name, out var spelled))
         {
             return spelled;
@@ -440,11 +545,11 @@ internal static class ProfileExporter
         };
     }
 
-    private static ProfileIdentity Identity(UserAgentReport? userAgent, string? productOverride)
+    private static ProfileIdentity Identity(UserAgentReport? userAgent, ExportSettings? settings)
     {
-        var product = productOverride ?? userAgent?.Product.Replace(" (iOS)", "", StringComparison.Ordinal) ?? "Client";
-        var version = userAgent?.MajorVersion?.ToString(CultureInfo.InvariantCulture) ?? "0";
-        var platform = userAgent?.Platform switch
+        var product = settings?.Client ?? userAgent?.Product.Replace(" (iOS)", "", StringComparison.Ordinal) ?? "Client";
+        var version = settings?.Version ?? userAgent?.MajorVersion?.ToString(CultureInfo.InvariantCulture) ?? "0";
+        var platform = settings?.Platform ?? userAgent?.Platform switch
         {
             "Windows" => ClientPlatform.Windows,
             "macOS" => ClientPlatform.MacOS,
@@ -462,7 +567,8 @@ internal static class ProfileExporter
         return new ProfileIdentity(name.ToString(), platform, product, version);
     }
 
-    /// <summary>"python-requests_2" → "PythonRequests2": a C# identifier from words separated by anything but letters and digits.</summary>
+    /// <summary>"python-requests_2" → "PythonRequests2": a C# identifier from words separated by anything but letters and digits. Numbers stay
+    /// apart, "Curl_8.24" → "Curl8_24": 8.24 isn't 82.4.</summary>
     private static string PascalCase(string words)
     {
         var parts = new StringBuilder();
@@ -473,6 +579,11 @@ internal static class ProfileExporter
             {
                 upper = true;
                 continue;
+            }
+
+            if (upper && char.IsAsciiDigit(c) && parts.Length > 0 && char.IsAsciiDigit(parts[^1]))
+            {
+                parts.Append('_');
             }
 
             parts.Append(upper ? char.ToUpperInvariant(c) : c);

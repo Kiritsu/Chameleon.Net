@@ -255,9 +255,10 @@ requests an export needs:
 - a navigation and a `fetch()` over plain HTTP/1.1, for header casing and the headers sent only over HTTP/2.
 
 It ends on the exported profile, ready to copy or download. For other clients, such as an app on a phone, `/profiles`
-lists every client seen (address and `User-Agent`), and `/profile/{id}` exports one of them. What a client didn't show is
-listed in comments at the top of the file, for example no WebSocket or only one TLS connection (so Chrome's shuffle
-can't be detected). Review those before using the profile.
+lists every client seen (address and `User-Agent`), and `/profile/{id}` exports one of them. `/profile/all` exports
+everything seen as one client, for tools that change or omit their `User-Agent`. What a client didn't show is listed in
+comments at the top of the file, for example no WebSocket or only one TLS connection (so Chrome's shuffle can't be
+detected). Review those before using the profile.
 
 The tests run every built-in profile through the inspector over loopback, for HTTP/2, HTTP/1.1 and WebSockets. They
 also export each one, compile the export, and check that it produces the same fingerprints as the original.
@@ -270,10 +271,15 @@ scripted headless browser), turning the capture into a profile, and verifying it
 ### Automated profile updates
 
 The `Profiles` workflow (`.github/workflows/profiles.yml`) runs every Monday:
-1. It installs the latest Chrome, Edge, Firefox, Brave and Opera on GitHub's Windows, macOS and Linux runners, and Safari
-   on macOS.
-2. It opens each one at the inspector's `/capture` page (`eng/profile-capture/Capture.ps1`). Browsers run with a visible
-   window, under a virtual display on Linux, because headless browsers identify themselves.
+1. It captures browsers: the latest Chrome, Edge, Firefox, Brave and Opera on GitHub's Windows, macOS and Linux runners,
+   and Safari on macOS. Each one opens the inspector's `/capture` page (`eng/profile-capture/Capture.ps1`). Browsers run
+   with a visible window, under a virtual display on Linux, because headless browsers identify themselves.
+2. It captures HTTP tools, by having each one send the same kinds of requests (`eng/profile-capture/CaptureTool.ps1`):
+   - curl and .NET's `HttpClient` on all three systems, because they use the system's TLS library;
+   - wget, Node.js (`fetch` and `https`), Python (requests, httpx and aiohttp) and Go's `net/http` on Linux only.
+
+   curl and wget are the versions the runner comes with. Libraries are captured with their default settings, which
+   leave HTTP/2 off in `HttpClient` and httpx.
 3. Every version that isn't built in yet goes into one rolling pull request, on the `profiles/pending` branch
    (`eng/profile-capture/Propose.ps1`). Each profile is one commit that adds it and points its "latest" alias at it,
    after the offline tests have put it through the inspector end to end; a profile that fails them is left out and
@@ -281,7 +287,7 @@ The `Profiles` workflow (`.github/workflows/profiles.yml`) runs every Monday:
 4. The pull request description has a section per profile: the fingerprints, the inspector's findings, what the
    capture couldn't observe, and the changes from the previous version. Nothing is merged without a review.
 
-It can also be started by hand from the Actions tab, for a subset of captures (`only: chrome:windows,firefox:linux`).
+It can also be started by hand from the Actions tab, for a subset of captures (`only: chrome:windows,curl:linux`).
 
 Setup:
 - Allow GitHub Actions to create pull requests (Settings → Actions → General → Workflow permissions).
@@ -290,7 +296,8 @@ Setup:
   either way.
 
 Locally, `./eng/profile-capture/Capture.ps1 -Browser edge -SkipInstall -NoTrust` captures the installed Edge without
-changing the machine.
+changing the machine. `./eng/profile-capture/CaptureTool.ps1 -Tool curl` does the same for a tool; the others are
+`wget`, `dotnet`, `node-fetch`, `node-https`, `python-requests`, `python-httpx`, `python-aiohttp` and `go`.
 
 ## Limitations
 

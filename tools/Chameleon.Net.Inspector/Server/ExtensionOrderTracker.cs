@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using Chameleon.Net.Inspector.Analysis;
 using Chameleon.Net.Inspector.Reports;
 using Chameleon.Net.Inspector.Tls;
 
@@ -16,7 +17,7 @@ internal sealed class ExtensionOrderTracker
 
     public ExtensionOrderReport Record(IPAddress address, string helloKey, ClientHelloDetails hello)
     {
-        var order = string.Join(',', hello.ExtensionTypes.Select(static t => TlsNames.IsGrease(t) ? "GREASE" : t.ToString(CultureInfo.InvariantCulture)));
+        var order = string.Join(',', hello.ExtensionTypes.Where(static t => !KnownClients.VariableExtensions.Contains(t)).Select(static t => TlsNames.IsGrease(t) ? "GREASE" : t.ToString(CultureInfo.InvariantCulture)));
         lock (_lock)
         {
             if (_seen.Count >= MaxEntries)

@@ -193,7 +193,8 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
             client.Add(new("Cookie", cookieHeader));
         }
 
-        foreach (var (name, value) in profile.Headers.DefaultsFor(RequestKind.WebSocket, http2: false))
+        var headers = profile.Headers.Over(http2: false);
+        foreach (var (name, value) in headers.DefaultsFor(RequestKind.WebSocket, http2: false))
         {
             if (!caller.Concat(client).Any(header => string.Equals(header.Key, name, StringComparison.OrdinalIgnoreCase)))
             {
@@ -201,7 +202,7 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
             }
         }
 
-        var ordered = HeaderOrdering.Order(caller, client, profile.WebSocket.HandshakeHeaderOrder, profile.Headers.Http1Casing, profile.Headers.OrderMode);
+        var ordered = HeaderOrdering.Order(caller, client, profile.WebSocket.HandshakeHeaderOrder, headers.Http1Casing, headers.OrderMode);
         if (proxyAuthorization is not null)
         {
             ordered = [.. ordered, new("Proxy-Authorization", proxyAuthorization)];

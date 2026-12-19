@@ -39,7 +39,9 @@ public sealed class InspectorAnalysisTests
     [InlineData(FirefoxUserAgent, "Firefox", "Firefox", 156, "Windows", false)]
     [InlineData("okhttp/4.12.0", "OkHttp", "OkHttp", 4, null, false)]
     [InlineData("python-requests/2.32.3", "python-requests", "Tool", 2, null, false)]
-    public void UserAgentNamesTheStackUnderneath(string userAgent, string product, string family, int version, string? platform, bool mobile)
+    [InlineData("node", "node", "Tool", null, null, false)]
+    [InlineData("Python/3.14 aiohttp/3.14.1", "aiohttp", "Tool", 3, null, false)]
+    public void UserAgentNamesTheStackUnderneath(string userAgent, string product, string family, int? version, string? platform, bool mobile)
     {
         var parsed = UserAgentParser.Parse(userAgent)!;
 
