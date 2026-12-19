@@ -70,9 +70,9 @@ the same fingerprints from Chameleon.Net as from the real client.
 | `FirefoxWindows` | `Firefox156Windows` | Firefox 156 | `t13d1517h2_8daaf6152771_3cbfd9057e0d` | `1:65536;2:0;4:131072;5:16384\|12517377\|0\|m,p,a,s` |
 
 These are the hand-made profiles. Newer versions of each browser, on Windows, macOS and Linux, arrive through the
-automated capture below, so `src/Chameleon.Net/Profiles/BuiltIn/` has the full list. A "latest" alias, such as
-`BuiltInProfiles.EdgeWindows` or `ChromeMacOS`, always points to the newest profile of that browser on that OS. A
-versioned name like `Edge153Windows` stays the same forever.
+automated capture below, as do HTTP tools such as curl. **[docs/profiles.md](docs/profiles.md) lists every profile.** A
+"latest" alias, such as `BuiltInProfiles.EdgeWindows` or `ChromeMacOS`, always points to the newest profile of that
+client on that OS. A versioned name like `Edge153Windows` stays the same forever.
 
 What the profiles reproduce, depending on the client: cipher suite and extension order, GREASE (placement and
 per-connection values), Chrome's extension shuffle, X25519MLKEM768 post-quantum key shares, certificate compression,
@@ -281,9 +281,10 @@ The `Profiles` workflow (`.github/workflows/profiles.yml`) runs every Monday:
    curl and wget are the versions the runner comes with. Libraries are captured with their default settings, which
    leave HTTP/2 off in `HttpClient` and httpx.
 3. Every version that isn't built in yet goes into one rolling pull request, on the `profiles/pending` branch
-   (`eng/profile-capture/Propose.ps1`). Each profile is one commit that adds it and points its "latest" alias at it,
-   after the offline tests have put it through the inspector end to end; a profile that fails them is left out and
-   fails the run. While the pull request is open, later runs add to it, so profile pull requests never conflict.
+   (`eng/profile-capture/Propose.ps1`). Each profile is one commit that adds it, points its "latest" alias at it and
+   updates [docs/profiles.md](docs/profiles.md), after the offline tests have put it through the inspector end to end; a
+   profile that fails them is left out and fails the run. While the pull request is open, later runs add to it, so
+   profile pull requests never conflict.
 4. The pull request description has a section per profile: the fingerprints, the inspector's findings, what the
    capture couldn't observe, and the changes from the previous version. Nothing is merged without a review.
 

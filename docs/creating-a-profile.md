@@ -298,6 +298,8 @@ Capture (or read) the Upgrade request:
 Built-in profiles are C# data in `src/Chameleon.Net/Profiles/BuiltIn/<Name>.cs`, one file per
 profile, as a property on the partial `BuiltInProfiles` class. The `<summary>` carries the
 expected fingerprint strings and the capture provenance (client build, OS, date, method).
+Afterwards, update the [list of profiles](profiles.md), which a test checks:
+`dotnet run --project tools/Chameleon.Net.Inspector -- --profile-list docs/profiles.md`.
 `IProfileSerializer` is the contract for loading captured profiles at runtime; it has no
 implementation or file format yet.
 

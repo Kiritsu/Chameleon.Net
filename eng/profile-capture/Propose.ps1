@@ -11,8 +11,8 @@
 
     For each <Profile>.json under -ArtifactsDirectory (written next to <Profile>.cs and Latest/<Alias>.cs by the inspector):
     - skips it when src/Chameleon.Net/Profiles/BuiltIn/<Profile>.cs already exists, on the base branch or in the pull request;
-    - otherwise adds the profile, points its "latest" alias at it, builds and runs the offline tests (which put every built-in
-      profile through the inspector) and commits it. A profile that fails the build or tests is left out, and the run fails
+    - otherwise adds the profile, points its "latest" alias at it, updates docs/profiles.md, builds and runs the offline tests
+      (which put every built-in profile through the inspector) and commits it. A profile that fails the build or tests is left out, and the run fails
       once the others are proposed; its capture stays in the workflow artifacts.
     Then it pushes the branch and opens the pull request, or adds a section per new profile to its description: the
     fingerprints, the inspector's findings, the capture notes and the changes from the previous version.
@@ -44,6 +44,7 @@ $repository = (Resolve-Path (Join-Path $PSScriptRoot '..' '..')).Path
 $ArtifactsDirectory = (Resolve-Path $ArtifactsDirectory).Path
 Set-Location $repository
 $builtIn = 'src/Chameleon.Net/Profiles/BuiltIn'
+$list = 'docs/profiles.md'
 $bot = @('-c', 'user.name=github-actions[bot]', '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com')
 $title = 'Add new built-in profiles'
 # GitHub refuses descriptions over 65536 characters; past this, new sections leave their diff to the Files changed tab.
@@ -191,7 +192,7 @@ foreach ($file in $exports) {
     }
 
     Write-Host "Proposing $property ($($metadata.label))"
-    $saved = @($target, $aliasTarget) | ForEach-Object { @{ Path = $_; Content = (Test-Path $_) ? (Get-Content $_ -Raw) : $null } }
+    $saved = @($target, $aliasTarget, $list) | ForEach-Object { @{ Path = $_; Content = (Test-Path $_) ? (Get-Content $_ -Raw) : $null } }
     $previous = Get-AliasTarget $aliasTarget
     New-Item -ItemType Directory -Force (Split-Path $aliasTarget) | Out-Null
     Copy-Item (Join-Path $file.DirectoryName "$property.cs") $target
@@ -200,6 +201,7 @@ foreach ($file in $exports) {
 
     try {
         Invoke-Native dotnet @('build', 'Chameleon.Net.slnx', '-c', 'Release', '-v', 'q', '-nologo')
+        Invoke-Native dotnet @('run', '--project', 'tools/Chameleon.Net.Inspector', '-c', 'Release', '--no-build', '--', '--profile-list', $list)
         Invoke-Native dotnet @('test', '--solution', 'Chameleon.Net.slnx', '-c', 'Release', '--no-build')
     } catch {
         Write-Warning "$property doesn't pass the build and offline tests, so it is left out: $_"
@@ -217,7 +219,7 @@ foreach ($file in $exports) {
         continue
     }
 
-    Invoke-Native git @('add', '--', $target, $aliasTarget)
+    Invoke-Native git @('add', '--', $target, $aliasTarget, $list)
     Invoke-Native git ($bot + @('commit', '-q', '-m', "Add the $property built-in profile", '-m', "Captured from $($metadata.label) by eng/profile-capture."))
 }
 

@@ -22,8 +22,10 @@ internal sealed class KnownClients
         var clients = new List<KnownClient>();
         foreach (var profile in profiles)
         {
-            var hello = ClientHelloDetails.Parse(await CaptureHandshakeAsync(profile.Tls));
-            clients.Add(new KnownClient(profile, FamilyOf(profile), TlsKey(hello), AkamaiFingerprint.Compute(profile.Http2)));
+            var record = await CaptureHandshakeAsync(profile.Tls);
+            var hello = ClientHelloDetails.Parse(record.AsSpan(5));
+            var ja4 = TlsFingerprinter.Compute(ClientHelloParser.Parse(record)).Ja4;
+            clients.Add(new KnownClient(profile, FamilyOf(profile), TlsKey(hello), ja4, AkamaiFingerprint.Compute(profile.Http2)));
         }
 
         return new KnownClients(clients);
@@ -86,7 +88,7 @@ internal sealed class KnownClients
             // Expected: the capturing transport has no server behind it.
         }
 
-        return transport.Written.AsSpan(5).ToArray();
+        return transport.Written;
     }
 
     private sealed class CapturingTransport : ITransport
@@ -121,7 +123,7 @@ internal sealed class KnownClients
     }
 }
 
-internal sealed record KnownClient(ClientProfile Profile, ClientFamily Family, string TlsKey, string Akamai)
+internal sealed record KnownClient(ClientProfile Profile, ClientFamily Family, string TlsKey, string Ja4, string Akamai)
 {
     public string Name => Profile.Identity.Name;
 

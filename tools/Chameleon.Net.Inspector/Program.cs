@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Chameleon.Net.Inspector;
+using Chameleon.Net.Inspector.Export;
 using Chameleon.Net.Inspector.Reports;
 using Chameleon.Net.Inspector.Server;
 using Chameleon.Net.Profiles;
@@ -12,6 +13,7 @@ const string usage = """
     Usage: Chameleon.Net.Inspector [--port 8443] [--listen loopback|any|<address>] [--cert <file.pfx> [--cert-password <password>]] [--log <file.jsonl>]
                                    [--connection-log <file.jsonl>] [--export-dir <dir>] [--export-format standalone|builtin] [--export-client <name>]
                                    [--export-platform <platform>] [--export-version <version>] [--export-label <text>]
+           Chameleon.Net.Inspector --profile-list <file.md>
 
       --port      TLS and plain HTTP on the same port (default 8443). HTTP/2 over TLS via ALPN, or h2c with prior knowledge.
       --listen    loopback (default), any (to test a phone on the same network), or one address.
@@ -25,6 +27,8 @@ const string usage = """
       --export-platform  Windows, MacOS, Linux, Android or IOS, instead of the User-Agent's (tools don't name one).
       --export-version   The version, such as 8.24, instead of the User-Agent's major one.
       --export-label   Where the capture came from, for the builtin profile's documentation.
+
+      --profile-list   Write the list of built-in profiles (docs/profiles.md) and exit.
 
     Every request is answered with its JSON report; a WebSocket upgrade gets it as the first text message.
 
@@ -81,6 +85,9 @@ for (var i = 0; i < args.Length; i++)
         case "--export-label" when i + 1 < args.Length:
             export = export with { Label = args[++i] };
             break;
+        case "--profile-list" when i + 1 < args.Length:
+            await File.WriteAllTextAsync(args[i + 1], await ProfileListWriter.WriteAsync());
+            return 0;
         default:
             Console.WriteLine(usage);
             return args[i] is "-h" or "--help" ? 0 : 1;
