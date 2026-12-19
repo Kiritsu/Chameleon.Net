@@ -89,6 +89,9 @@ function Invoke-Curl($Certificates) {
         if ($LASTEXITCODE -notin 0, 28) {
             throw "curl's WebSocket exited with $LASTEXITCODE."
         }
+
+        # GitHub Actions ends a pwsh step with the last exit code, so the expected 28 would fail it.
+        $global:LASTEXITCODE = 0
     }
 }
 
