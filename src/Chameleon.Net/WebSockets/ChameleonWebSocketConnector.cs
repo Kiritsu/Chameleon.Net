@@ -47,6 +47,7 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
             ResumeSessions = options.TlsSessionResumption,
             SessionCache = options.TlsSessionCache ?? new TlsSessionCache(),
             ClientCertificates = ClientCertificateSource.From(options),
+            EchConfigProvider = options.EchConfigProvider,
         };
         _routing = new ProxyRouting(new TcpTransport(options.DnsResolver, options.LocalAddress), options.Proxy, _tlsConnectionFactory, options.TcpFingerprintApplicator);
         _connectTimeout = options.ConnectTimeout;

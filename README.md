@@ -44,8 +44,8 @@ A request goes through four layers. Each one is driven by the profile:
      Chrome's per-connection extension shuffle, and padding. The handshake transcript is fed those exact bytes, so
      what goes on the wire is what gets authenticated.
    - Chameleon.Net also fills in what browsers need and BouncyCastle lacks: X25519MLKEM768 post-quantum key shares,
-     compressed certificates (brotli/zlib/zstd), ALPS, GREASE ECH, and TLS 1.3 session resumption with tickets
-     reused like BoringSSL does.
+     compressed certificates (brotli/zlib/zstd), ALPS, GREASE ECH (and real ECH, opt-in), and TLS 1.3 session resumption with
+     tickets reused like BoringSSL does.
    - BouncyCastle runs in its non-blocking mode: Chameleon.Net reads and writes the socket with async I/O and hands
      the bytes to it. A connection waiting for data, such as an idle WebSocket, holds no thread.
 3. **HTTP**: HTTP/1.1 and HTTP/2 (with HPACK) are implemented here, not taken from .NET, so the profile controls the
@@ -76,7 +76,7 @@ client on that OS. A versioned name like `Edge153Windows` stays the same forever
 
 What the profiles reproduce, depending on the client: cipher suite and extension order, GREASE (placement and
 per-connection values), Chrome's extension shuffle, X25519MLKEM768 post-quantum key shares, certificate compression,
-ALPS, GREASE ECH, record size limit, TLS 1.3 session resumption, HTTP/2 SETTINGS / WINDOW_UPDATE / HEADERS priority /
+ALPS, GREASE and real ECH, record size limit, TLS 1.3 session resumption, HTTP/2 SETTINGS / WINDOW_UPDATE / HEADERS priority /
 pseudo-header order / first stream id, header order and defaults per request kind (navigation, `fetch()`, WebSocket),
 and OkHttp's connection pooling and header handling.
 
@@ -166,12 +166,31 @@ var connector = new ChameleonWebSocketConnector(options);
 - **`CertificateValidator`**: defaults to the OS trust store, and requires a certificate meant for server authentication.
 - **`ClientCertificates`** and **`ClientCertificateSelector`**: for servers that ask for a certificate (mutual TLS), with RSA
   or ECDSA keys, which are never exported. Any target that asks gets one, redirects included; the selector can decide per host.
+- **`EchConfigProvider`**: encrypts the ClientHello, host name included, for servers that publish a key (Encrypted ClientHello),
+  see [below](#encrypted-clienthello).
 - **`DnsResolver`** and **`LocalAddress`**: look host names up your own way, such as DNS over HTTPS, and choose the local
   address to connect from. They apply to targets and proxies alike.
 - **`TcpFingerprintApplicator`**: shapes each socket after `ClientProfile.Transport` before it connects. `TtlFingerprintApplicator`
   sets the TTL. The built-in profiles have no `Transport`, so add one:
   `profile with { Transport = new TransportProfile(null, Ttl: 64, null, null) }`.
 - **`ConnectTimeout`**, **`AllowAutoRedirect`**, **`MaxAutomaticRedirections`**, **`LoggerFactory`**.
+
+### Encrypted ClientHello
+
+Browser profiles send GREASE ECH, as browsers do to servers without ECH. To use the real thing, say where the keys come from:
+
+```csharp
+var options = new ChameleonOptions
+{
+    ProfileSelector = new FixedProfileSelector(BuiltInProfiles.ChromeWindows),
+    EchConfigProvider = new DnsOverHttpsEchConfigProvider(new Uri("https://cloudflare-dns.com/dns-query")),
+};
+```
+
+- Hosts that publish no key still get GREASE ECH. Implement `IEchConfigProvider` to get the keys another way.
+- A server that rejects the key must prove it owns the public name before its replacement is used, and never gets a client
+  certificate. If it then says it has no ECH, the client connects without it, as the RFC asks.
+- Host addresses still come from the OS, which usually asks for them in clear: set `DnsResolver` as well to hide the name there.
 
 ### A proxy per request
 
@@ -309,7 +328,7 @@ changing the machine. `./eng/profile-capture/CaptureTool.ps1 -Tool curl` does th
 
 ## Limitations
 
-- HTTP/3 and QUIC are not implemented; neither is real ECH (GREASE ECH is).
+- HTTP/3 and QUIC are not implemented.
 - Delegated credentials (offered by the Firefox profile) are not supported if a server uses them.
 - WebSockets always go over HTTP/1.1 (no RFC 8441).
 - TCP/IP-level fingerprints (window size, options) come from the OS, except the TTL (see `TcpFingerprintApplicator`). Behind a

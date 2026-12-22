@@ -78,4 +78,13 @@ public sealed class ChameleonOptions
     /// <summary>Null (the default): each handler or connector keeps its own tickets. Give the handler and the WebSocket connector the same
     /// instance to have them resume each other's sessions, like one OkHttpClient used for both.</summary>
     public TlsSessionCache? TlsSessionCache { get; set; }
+
+    /// <summary>Turns on real Encrypted ClientHello (RFC 9849) for profiles that send an ECH extension, as Chrome and Firefox do: the host name is
+    /// encrypted with the key this returns for the host, e.g. <see cref="DnsOverHttpsEchConfigProvider"/> from its HTTPS DNS record. Null (the
+    /// default) sends GREASE ECH and looks nothing up.
+    /// <para>Hosts without a configuration are reached as before, host name in clear; if the lookup itself fails, so does the connection. A server
+    /// may replace the key or turn ECH off, but only once <see cref="CertificateValidator"/> accepted its certificate for the configuration's
+    /// public name: a validator that accepts anything lets anyone on the path turn it off. Proxied connections are looked up too, without going
+    /// through <see cref="Proxy"/>.</para></summary>
+    public IEchConfigProvider? EchConfigProvider { get; set; }
 }

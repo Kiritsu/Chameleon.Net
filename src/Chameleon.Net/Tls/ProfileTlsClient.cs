@@ -29,13 +29,19 @@ internal sealed class ProfileTlsClient : DefaultTlsClient
     /// <summary>Answers the server's CertificateRequest; null sends no certificate.</summary>
     public ClientCertificateAnswer? ClientCertificates { get; set; }
 
+    /// <summary>Real ECH on this connection, if any. The hello content stays the same: <see cref="EchHandshake"/> derives both hellos from it.</summary>
+    public EchHandshake? Ech { get; set; }
+
     public override IList<TlsPskExternal>? GetExternalPsks() =>
         Resumption is { } ticket ? [new BasicTlsPskExternal(ticket.Identity, Crypto.CreateSecret(ticket.Psk), ticket.PrfAlgorithm)] : null;
 
     public override short[] GetPskKeyExchangeModes() =>
         Find<PskKeyExchangeModesExtension>()?.Modes.Select(static mode => (short)mode).ToArray() ?? base.GetPskKeyExchangeModes();
 
-    public override TlsAuthentication GetAuthentication() => new ValidatingAuthentication(_certificateValidator, _serverName, Crypto, ClientCertificates);
+    // Asked for once the ServerHello told whether ECH was accepted.
+    public override TlsAuthentication GetAuthentication() => Ech is { Status: EchStatus.Rejected } rejected
+        ? new PublicNameAuthentication(new ValidatingAuthentication(_certificateValidator, rejected.PublicName, Crypto, clientCertificates: null))
+        : new ValidatingAuthentication(_certificateValidator, _serverName, Crypto, ClientCertificates);
 
     public override int[] GetCipherSuites() => _profile.CipherSuites.Select(static suite => (int)suite).ToArray();
 
@@ -203,6 +209,14 @@ internal sealed class ProfileTlsClient : DefaultTlsClient
         TlsUtilities.WriteOpaque16(enc, body);
         TlsUtilities.WriteOpaque16(payload, body);
         return body.ToArray();
+    }
+
+    /// <summary>A server that rejected ECH answers for the public name, and never gets a client certificate (RFC 9849 §6.1.7).</summary>
+    private sealed class PublicNameAuthentication(ValidatingAuthentication publicName) : TlsAuthentication
+    {
+        public TlsCredentials? GetClientCredentials(Org.BouncyCastle.Tls.CertificateRequest certificateRequest) => null;
+
+        public void NotifyServerCertificate(TlsServerCertificate serverCertificate) => publicName.NotifyServerCertificate(serverCertificate);
     }
 
     private sealed class ValidatingAuthentication : TlsAuthentication

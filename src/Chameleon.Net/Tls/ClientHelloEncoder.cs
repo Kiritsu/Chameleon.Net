@@ -248,7 +248,7 @@ public sealed class ClientHelloEncoder : IClientHelloEncoder
     /// <summary>Everything random about one connection's ClientHello.</summary>
     private sealed record Choices(List<TlsExtension> Layout, int[] ExtensionGrease, int CipherSuite, int Group, int Version, int SignatureAlgorithm);
 
-    private sealed class ConnectionEncoder(ClientHelloEncoder owner) : IClientHelloEncoder
+    internal sealed class ConnectionEncoder(ClientHelloEncoder owner) : IClientHelloEncoder
     {
         private TlsProfile? _profile;
         private Choices? _choices;
@@ -257,6 +257,19 @@ public sealed class ClientHelloEncoder : IClientHelloEncoder
         {
             ArgumentNullException.ThrowIfNull(hello);
             ArgumentNullException.ThrowIfNull(profile);
+            var retry = Advance(profile);
+            return EncodeWith(hello, profile, _choices!, retry);
+        }
+
+        /// <summary>With real ECH: the outer hello, whose shape is that of the plain one.</summary>
+        public byte[] Encode(ClientHello hello, TlsProfile profile, EchHandshake ech, Action<byte[]> writeBinder)
+        {
+            var retry = Advance(profile);
+            return ech.Encode(hello, outer => EncodeWith(outer, profile, _choices!, retry), writeBinder);
+        }
+
+        private bool Advance(TlsProfile profile)
+        {
             // A second ClientHello on the same connection answers a HelloRetryRequest.
             var retry = _choices is not null && ReferenceEquals(_profile, profile);
             if (!retry)
@@ -265,7 +278,7 @@ public sealed class ClientHelloEncoder : IClientHelloEncoder
                 _choices = owner.Draw(profile);
             }
 
-            return EncodeWith(hello, profile, _choices!, retry);
+            return retry;
         }
     }
 }
