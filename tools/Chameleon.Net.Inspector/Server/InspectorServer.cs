@@ -348,6 +348,13 @@ internal sealed class InspectorServer : IAsyncDisposable
         }
         catch (InvalidOperationException exception)
         {
+            if (_export.Directory is { } refused)
+            {
+                // The capture scripts wait for the export: this tells them why there won't be one.
+                Directory.CreateDirectory(refused);
+                File.WriteAllText(Path.Combine(refused, "export-refused.txt"), exception.Message);
+            }
+
             return Text(409, exception.Message);
         }
 
@@ -390,6 +397,7 @@ internal sealed class InspectorServer : IAsyncDisposable
             export.Fingerprints.Ja3Hash,
             export.Profile.Tls.Shuffle != Profiles.ExtensionShufflePolicy.None,
             export.Fingerprints.Akamai,
+            _export.VirtualDevice,
             reports.Count == 0 ? Verdict.Consistent : reports.Max(static r => r.Verdict),
             [.. reports.SelectMany(static r => r.Findings).DistinctBy(static f => f.Id)],
             export.Notes);
@@ -405,8 +413,10 @@ internal sealed class InspectorServer : IAsyncDisposable
 /// <param name="Platform">Platform to use instead of the User-Agent's, for tools, whose User-Agent names none.</param>
 /// <param name="Version">Version to use instead of the User-Agent's major one ("8.24"), for tools, whose minor versions matter or which send none.</param>
 /// <param name="Label">Provenance for the built-in profile's documentation, e.g. "Google Chrome 153.0.7012.4 on GitHub Actions windows-2025".</param>
+/// <param name="PlatformVersion">The system's version ("16"), for clients that use the system's TLS library: part of the profile's name, not of its alias's.</param>
+/// <param name="VirtualDevice">The client runs on an emulator or a simulator: the export says so, and is refused when it shows.</param>
 internal sealed record ExportSettings(string? Directory = null, bool BuiltIn = false, string? Client = null, string? Label = null,
-    Profiles.ClientPlatform? Platform = null, string? Version = null);
+    Profiles.ClientPlatform? Platform = null, string? Version = null, string? PlatformVersion = null, VirtualDevice? VirtualDevice = null);
 
 /// <summary>Saved next to each export, for the pull request that proposes it. Tools may have no User-Agent, or no HTTP/2: written as null.</summary>
 internal sealed record ExportMetadata(
@@ -419,6 +429,7 @@ internal sealed record ExportMetadata(
     string Ja3Hash,
     bool ExtensionShuffle,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Akamai,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] VirtualDevice? VirtualDevice,
     Verdict Verdict,
     IReadOnlyList<Finding> Findings,
     IReadOnlyList<string> Notes);

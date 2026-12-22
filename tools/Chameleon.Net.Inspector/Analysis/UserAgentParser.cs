@@ -39,7 +39,7 @@ internal static partial class UserAgentParser
             return ("Firefox", ClientFamily.Firefox, firefox);
         }
 
-        if (Match(ua, "Edg") is { } edge)
+        if ((Match(ua, "Edg") ?? Match(ua, "EdgA")) is { } edge)
         {
             return ("Edge", ClientFamily.Chromium, edge);
         }

@@ -107,3 +107,30 @@ function Write-Export($Metadata) {
     Write-Host "Exported $($export.property): JA4 $($export.ja4), Akamai $($export.akamai ?? 'none'), verdict $($export.verdict)."
     $export.notes | ForEach-Object { Write-Host "  - $_" }
 }
+
+# Waits for the export of a device's client, whose own errors stay on the device. -Open: opens the capture page there; again after a while if
+# the inspector hasn't seen it, since a device that has just booted may drop the first request.
+function Wait-Export([int] $Seconds, [scriptblock] $Open) {
+    $reports = Join-Path $OutputDirectory 'reports.jsonl'
+    $refused = Join-Path $OutputDirectory 'export-refused.txt'
+    $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+    $reopen = [DateTime]::MinValue
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $opened = (Test-Path $reports) -and (Select-String -Path $reports -Pattern '"path":"/capture"' -SimpleMatch -Quiet)
+        if ($Open -and -not $opened -and [DateTime]::UtcNow -ge $reopen) {
+            try { & $Open | Out-Host } catch { Write-Warning "$_" }
+            $reopen = [DateTime]::UtcNow.AddSeconds(60)
+        }
+
+        Start-Sleep -Seconds 2
+        if (Test-Path $refused) {
+            throw "The inspector refused to export this profile: $(Get-Content $refused -Raw)"
+        }
+
+        if ($metadata = Get-Export) {
+            return $metadata
+        }
+    }
+
+    throw "No export within $Seconds seconds; the inspector's log is in the artifacts."
+}

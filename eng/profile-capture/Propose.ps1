@@ -1,8 +1,8 @@
 #Requires -Version 7.4
 <#
 .SYNOPSIS
-    Adds every new client version that Capture.ps1 (browsers) and CaptureTool.ps1 (tools) exported, and every built-in profile
-    whose capture changed, to one rolling pull request.
+    Adds every new client version that Capture.ps1 (browsers), CaptureTool.ps1 (tools), CaptureAndroid.ps1 and CaptureIos.ps1
+    exported, and every built-in profile whose capture changed, to one rolling pull request.
 
 .DESCRIPTION
     All proposals go to a single branch, -Branch (profiles/pending), and a single pull request. While that pull request is
@@ -13,7 +13,7 @@
     For each <Profile>.json under -ArtifactsDirectory (written next to <Profile>.cs and Latest/<Alias>.cs by the inspector):
     - when src/Chameleon.Net/Profiles/BuiltIn/<Profile>.cs already exists, on the base branch or in the pull request, updates it
       if the capture differs by more than what varies from one capture to the next (see Merge-Capture), and skips it otherwise;
-    - when it doesn't, adds the profile and points its "latest" alias at it;
+    - when it doesn't, adds the profile and points its "latest" alias at it, unless that already names a newer version;
     - updates docs/profiles.md, builds and runs the offline tests (which put every built-in profile through the inspector) and
       commits it. A profile that fails the build or tests is left out, and the run fails once the others are proposed; its
       capture stays in the workflow artifacts.
@@ -68,6 +68,25 @@ function Get-AliasTarget([string] $Path) {
 
     $match = [regex]::Match((Get-Content $Path -Raw), '=>\s*(\w+)\s*;')
     return $match.Success ? $match.Groups[1].Value : $null
+}
+
+# A built-in profile's client version, then its system's when the name has one: OkHttp4_12Android16 is 4.12, 16.
+function Get-ProfileVersion([string] $Property, [string] $Path) {
+    $client = [regex]::Match((Get-Content $Path -Raw), 'new ProfileIdentity\("[^"]*", ClientPlatform\.\w+, "[^"]*", "(\d+(?:\.\d+)*)"\)').Groups[1].Value
+    $system = [regex]::Match($Property, '(?:Android|IOS)(\d+)$').Groups[1].Value
+    return @($client, $system) | ForEach-Object { [version] ($_ -match '\.' ? $_ : "$($_ ? $_ : 0).0") }
+}
+
+# Whether the alias should move to the new profile: a client can have several versions captured at once (OkHttp 4 and 5).
+function Test-Newer([string] $Previous, [string] $Property, [string] $NewFile) {
+    $previousFile = "$builtIn/$Previous.cs"
+    if (-not $Previous -or -not (Test-Path $previousFile)) {
+        return $true
+    }
+
+    $old = Get-ProfileVersion $Previous $previousFile
+    $new = Get-ProfileVersion $Property $NewFile
+    return $new[0] -gt $old[0] -or ($new[0] -eq $old[0] -and $new[1] -ge $old[1])
 }
 
 # A profile's code without its comments: they hold the capture's date, build and notes, which change every time.
@@ -172,7 +191,7 @@ function New-PullRequestHeader {
     return $lines -join "`n"
 }
 
-function New-ProfileSection($Metadata, [string] $Previous, [string] $Diff, [bool] $Updated) {
+function New-ProfileSection($Metadata, [string] $Previous, [string] $Diff, [bool] $Updated, [bool] $MovesAlias) {
     $run = $env:GITHUB_RUN_ID ? "[workflow run]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID)" : 'a local run'
     $ja3 = $Metadata.extensionShuffle ? 'changes per connection (extension shuffle)' : "``$($Metadata.ja3Hash)``"
     # Some tools send no User-Agent, or only speak HTTP/1.1.
@@ -187,11 +206,17 @@ function New-ProfileSection($Metadata, [string] $Previous, [string] $Diff, [bool
     $lines.Add('')
     $lines.Add("**$($Metadata.label)**, from $run.")
     $lines.Add('')
+    if ($Metadata.virtualDevice) {
+        $lines.Add("> **Captured on $($Metadata.virtualDevice -eq 'simulator' ? 'the iOS Simulator' : 'an Android emulator').** Compare the JA4, the cipher order and the headers with a real device's before merging.")
+        $lines.Add('')
+    }
+
     $lines.Add('| | |')
     $lines.Add('|---|---|')
     $lines.Add("| Profile | ``BuiltInProfiles.$($Metadata.property)`` (``$($Metadata.name)``) |")
     if (-not $Updated) {
-        $lines.Add("| Alias | ``BuiltInProfiles.$($Metadata.alias)`` → ``$($Metadata.property)``$($Previous ? " (was ``$Previous``)" : ' (new)') |")
+        $alias = $MovesAlias ? "``$($Metadata.property)``$($Previous ? " (was ``$Previous``)" : ' (new)')" : "``$Previous`` (unchanged: it is newer)"
+        $lines.Add("| Alias | ``BuiltInProfiles.$($Metadata.alias)`` → $alias |")
     }
 
     $lines.Add("| User-Agent | $userAgent |")
@@ -283,14 +308,18 @@ foreach ($file in $exports) {
     $saved = $paths | ForEach-Object { @{ Path = $_; Content = (Test-Path $_) ? (Get-Content $_ -Raw) : $null } }
     $previous = Get-AliasTarget $aliasTarget
     if (-not $updated) {
-        New-Item -ItemType Directory -Force (Split-Path $aliasTarget) | Out-Null
-        Copy-Item (Join-Path $file.DirectoryName 'Latest' "$($metadata.alias).cs") $aliasTarget
         # The previous version's, with the property renamed so that only real changes show.
         $previousFile = "$builtIn/$previous.cs"
         $before = ($previous -and (Test-Path $previousFile)) ? (Get-Content $previousFile -Raw).Replace($previous, $property) : $null
     }
 
     Set-Content $target $source -NoNewline
+    $movesAlias = -not $updated -and (Test-Newer $previous $property $target)
+    if ($movesAlias) {
+        New-Item -ItemType Directory -Force (Split-Path $aliasTarget) | Out-Null
+        Copy-Item (Join-Path $file.DirectoryName 'Latest' "$($metadata.alias).cs") $aliasTarget
+    }
+
     $diff = Get-ProfileDiff ($updated ? $property : $previous) $before $target
 
     try {
@@ -307,7 +336,7 @@ foreach ($file in $exports) {
         continue
     }
 
-    $sections.Add((New-ProfileSection $metadata $previous $diff $updated))
+    $sections.Add((New-ProfileSection $metadata $previous $diff $updated $movesAlias))
     if ($DryRun) {
         $replaced.AddRange([hashtable[]] $saved)
         continue

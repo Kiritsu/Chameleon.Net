@@ -13,6 +13,7 @@ const string usage = """
     Usage: Chameleon.Net.Inspector [--port 8443] [--listen loopback|any|<address>] [--cert <file.pfx> [--cert-password <password>]] [--log <file.jsonl>]
                                    [--connection-log <file.jsonl>] [--export-dir <dir>] [--export-format standalone|builtin] [--export-client <name>]
                                    [--export-platform <platform>] [--export-version <version>] [--export-label <text>]
+                                   [--export-platform-version <version>] [--export-virtual-device emulator|simulator]
            Chameleon.Net.Inspector --profile-list <file.md>
 
       --port      TLS and plain HTTP on the same port (default 8443). HTTP/2 over TLS via ALPN, or h2c with prior knowledge.
@@ -27,6 +28,10 @@ const string usage = """
       --export-platform  Windows, MacOS, Linux, Android or IOS, instead of the User-Agent's (tools don't name one).
       --export-version   The version, such as 8.24, instead of the User-Agent's major one.
       --export-label   Where the capture came from, for the builtin profile's documentation.
+
+      --export-platform-version  The system's version, such as 16, for clients using its TLS library: added to the profile's name.
+      --export-virtual-device    The client runs on an Android emulator or the iOS Simulator: say so in the profile, and refuse to
+                                 export one that couldn't be a real device's.
 
       --profile-list   Write the list of built-in profiles (docs/profiles.md) and exit.
 
@@ -81,6 +86,13 @@ for (var i = 0; i < args.Length; i++)
             break;
         case "--export-version" when i + 1 < args.Length:
             export = export with { Version = args[++i] };
+            break;
+        case "--export-platform-version" when i + 1 < args.Length:
+            export = export with { PlatformVersion = args[++i] };
+            break;
+        case "--export-virtual-device" when i + 1 < args.Length && Enum.TryParse<VirtualDevice>(args[i + 1], ignoreCase: true, out var device):
+            export = export with { VirtualDevice = device };
+            i++;
             break;
         case "--export-label" when i + 1 < args.Length:
             export = export with { Label = args[++i] };

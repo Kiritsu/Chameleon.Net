@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Trusts the capture's certificate authority (@raw/authority, added by the build) without touching OkHttp's own TLS setup. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="@raw/authority" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

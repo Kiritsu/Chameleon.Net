@@ -34,6 +34,13 @@ public sealed class InspectorAnalysisTests
         "Edge", "Chromium", 153, "Windows", false)]
     [InlineData("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Mobile Safari/537.36",
         "Chrome", "Chromium", 152, "Android", true)]
+    [InlineData("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36",
+        "Chrome", "Chromium", 159, "Android", true)]
+    [InlineData("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36 EdgA/159.0.0.0",
+        "Edge", "Chromium", 159, "Android", true)]
+    [InlineData("Mozilla/5.0 (Android 16; Mobile; rv:162.0) Gecko/162.0 Firefox/162.0", "Firefox", "Firefox", 162, "Android", true)]
+    [InlineData("Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1",
+        "Safari", "Safari", 27, "iOS", true)]
     [InlineData("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
         "Safari", "Safari", 18, "macOS", false)]
     [InlineData(FirefoxUserAgent, "Firefox", "Firefox", 156, "Windows", false)]
