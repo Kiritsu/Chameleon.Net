@@ -18,11 +18,11 @@ public sealed class Socks4Transport : ITransport
     private readonly bool _proxyResolvesHostNames;
     private readonly Func<string, CancellationToken, Task<IPAddress[]>> _resolve;
 
-    /// <param name="toProxy">How to reach the proxy itself, usually <see cref="TcpTransport"/>.</param>
+    /// <param name="toProxy">How to reach the proxy itself, usually <see cref="TcpTransport"/>, whose resolver then also looks up hosts for plain SOCKS4.</param>
     /// <param name="userId">Sent as the SOCKS4 user ID; none when null.</param>
     /// <param name="proxyResolvesHostNames">SOCKS4a: send host names for the proxy to resolve instead of resolving them here.</param>
     public Socks4Transport(ITransport toProxy, DnsEndPoint proxy, string? userId = null, bool proxyResolvesHostNames = false)
-        : this(toProxy, proxy, userId, proxyResolvesHostNames, static (host, cancellationToken) => Dns.GetHostAddressesAsync(host, AddressFamily.InterNetwork, cancellationToken))
+        : this(toProxy, proxy, userId, proxyResolvesHostNames, ResolverOf(toProxy))
     {
     }
 
@@ -44,6 +44,11 @@ public sealed class Socks4Transport : ITransport
         _proxyResolvesHostNames = proxyResolvesHostNames;
         _resolve = resolve;
     }
+
+    private static Func<string, CancellationToken, Task<IPAddress[]>> ResolverOf(ITransport toProxy) =>
+        toProxy is TcpTransport { Resolver: { } resolver }
+            ? async (host, cancellationToken) => [.. await resolver.ResolveAsync(host, cancellationToken).WaitAsync(cancellationToken).ConfigureAwait(false)]
+            : static (host, cancellationToken) => Dns.GetHostAddressesAsync(host, AddressFamily.InterNetwork, cancellationToken);
 
     private string Name => _proxyResolvesHostNames ? "SOCKS4a" : "SOCKS4";
 

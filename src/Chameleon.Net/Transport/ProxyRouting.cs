@@ -8,7 +8,10 @@ namespace Chameleon.Net.Transport;
 /// tunnel, SOCKS4(a) or SOCKS5. An <c>https</c> proxy is an HTTP proxy spoken to over TLS (see <see cref="TlsTransport"/>).
 /// Plain-http targets behind an HTTP proxy are not tunnelled: like OkHttp, the client talks to the proxy and sends absolute-form requests
 /// (see <see cref="ForwardProxyFor"/>).</summary>
-internal sealed class ProxyRouting(ITransport direct, IWebProxy? proxy, ITlsConnectionFactory tlsConnectionFactory)
+/// <param name="direct">Opens the connections to targets and proxies.</param>
+/// <param name="applicator">Shapes the sockets of a <see cref="TcpTransport"/> after the profile; other transports open their own.</param>
+internal sealed class ProxyRouting(
+    ITransport direct, IWebProxy? proxy, ITlsConnectionFactory tlsConnectionFactory, ITcpFingerprintApplicator? applicator = null)
 {
     /// <summary><see cref="Uri"/> knows no default port for the socks schemes and reports -1.</summary>
     private const int DefaultSocksPort = 1080;
@@ -36,14 +39,14 @@ internal sealed class ProxyRouting(ITransport direct, IWebProxy? proxy, ITlsConn
     }
 
     /// <summary>Connects to targets directly, or through a tunnel when there is a proxy.</summary>
-    public ITransport TransportThrough(ProxyServer? server, ClientProfile profile) => server is null ? direct : new ProxiedTransport(
+    public ITransport TransportThrough(ProxyServer? server, ClientProfile profile) => server is null ? Direct(profile) : new ProxiedTransport(
         server.Scheme switch
         {
             "http" or "https" => new HttpConnectTransport(ToHttpProxy(server, profile), server.Endpoint, server.Credentials,
                 profile.Headers.DefaultHeaders.FirstOrDefault(static h => string.Equals(h.Key, "User-Agent", StringComparison.OrdinalIgnoreCase)).Value),
-            "socks4" => new Socks4Transport(direct, server.Endpoint, server.UserName),
-            "socks4a" => new Socks4Transport(direct, server.Endpoint, server.UserName, proxyResolvesHostNames: true),
-            "socks5" or "socks5h" => new Socks5Transport(direct, server.Endpoint, server.Credentials),
+            "socks4" => new Socks4Transport(Direct(profile), server.Endpoint, server.UserName),
+            "socks4a" => new Socks4Transport(Direct(profile), server.Endpoint, server.UserName, proxyResolvesHostNames: true),
+            "socks5" or "socks5h" => new Socks5Transport(Direct(profile), server.Endpoint, server.Credentials),
             _ => throw Unsupported(server.Scheme),
         },
         server);
@@ -95,8 +98,11 @@ internal sealed class ProxyRouting(ITransport direct, IWebProxy? proxy, ITlsConn
     private static NotSupportedException Unsupported(string scheme) =>
         new($"Proxy scheme '{scheme}' is not supported; use http, https, socks4, socks4a or socks5.");
 
+    private ITransport Direct(ClientProfile profile) =>
+        applicator is not null && profile.Transport is { } fingerprint && direct is TcpTransport tcp ? tcp.WithFingerprint(applicator, fingerprint) : direct;
+
     private ITransport ToHttpProxy(ProxyServer server, ClientProfile profile) =>
-        server.Scheme == "https" ? new TlsTransport(direct, tlsConnectionFactory, profile.Tls) : direct;
+        server.Scheme == "https" ? new TlsTransport(Direct(profile), tlsConnectionFactory, profile.Tls) : Direct(profile);
 
     private static NetworkCredential? Credentials(Uri proxyUri, IWebProxy source)
     {

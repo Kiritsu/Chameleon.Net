@@ -36,7 +36,7 @@ reproduces a real client's fingerprint on every one of them.
 A request goes through four layers. Each one is driven by the profile:
 
 1. **Transport**: a TCP connection, possibly through an HTTP(S) (CONNECT), SOCKS4 or SOCKS5 proxy. The proxy doesn't
-   change what the target sees.
+   change what the target sees. A host's IPv6 and IPv4 addresses are raced (Happy Eyeballs), so a broken route costs little.
 2. **TLS**, by [BouncyCastle](https://www.bouncycastle.org/) rather than the OS:
    - The profile supplies the content (cipher suites, groups, signature algorithms, ALPN...). BouncyCastle runs the
      handshake and owns the key schedule.
@@ -156,8 +156,8 @@ var connector = new ChameleonWebSocketConnector(options);
     and `CertificateValidator` checks the proxy's certificate too. Client certificates are never offered to the proxy.
     Many proxies sold as "HTTPS" only tunnel https and speak plain HTTP themselves: use `http://` for those.
   - SOCKS4 reaches IPv4 addresses only and takes a user ID but no password; a password in the URI is rejected.
-  - Plain `socks4://` looks host names up with your own DNS, which reveals them locally and can return different
-    addresses than the proxy's location would. `socks4a://` (or `socks5://`) lets the proxy resolve them.
+  - Plain `socks4://` looks host names up with your own DNS (or `DnsResolver` when set), which reveals them locally and can
+    return different addresses than the proxy's location would. `socks4a://` (or `socks5://`) lets the proxy resolve them.
   - SOCKS URIs without a port use 1080.
   - It can change from one request to the next, see [below](#a-proxy-per-request).
 - **`Cookies`**: a `CookieContainer`, sent at the profile's position and filled from `Set-Cookie`.
@@ -166,6 +166,11 @@ var connector = new ChameleonWebSocketConnector(options);
 - **`CertificateValidator`**: defaults to the OS trust store, and requires a certificate meant for server authentication.
 - **`ClientCertificates`** and **`ClientCertificateSelector`**: for servers that ask for a certificate (mutual TLS), with RSA
   or ECDSA keys, which are never exported. Any target that asks gets one, redirects included; the selector can decide per host.
+- **`DnsResolver`** and **`LocalAddress`**: look host names up your own way, such as DNS over HTTPS, and choose the local
+  address to connect from. They apply to targets and proxies alike.
+- **`TcpFingerprintApplicator`**: shapes each socket after `ClientProfile.Transport` before it connects. `TtlFingerprintApplicator`
+  sets the TTL. The built-in profiles have no `Transport`, so add one:
+  `profile with { Transport = new TransportProfile(null, Ttl: 64, null, null) }`.
 - **`ConnectTimeout`**, **`AllowAutoRedirect`**, **`MaxAutomaticRedirections`**, **`LoggerFactory`**.
 
 ### A proxy per request
@@ -307,7 +312,8 @@ changing the machine. `./eng/profile-capture/CaptureTool.ps1 -Tool curl` does th
 - HTTP/3 and QUIC are not implemented; neither is real ECH (GREASE ECH is).
 - Delegated credentials (offered by the Firefox profile) are not supported if a server uses them.
 - WebSockets always go over HTTP/1.1 (no RFC 8441).
-- TCP/IP-level fingerprints (TTL, window size, options) come from the OS.
+- TCP/IP-level fingerprints (window size, options) come from the OS, except the TTL (see `TcpFingerprintApplicator`). Behind a
+  proxy, the target sees the proxy's.
 
 ## Building and testing
 

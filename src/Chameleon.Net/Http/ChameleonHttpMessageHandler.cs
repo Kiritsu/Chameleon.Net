@@ -41,11 +41,6 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
 
     private ChameleonHttpMessageHandler(ChameleonOptions options, IProfileSelector profileSelector)
     {
-        if (options.TcpFingerprintApplicator is not null)
-        {
-            throw new NotSupportedException("TcpFingerprintApplicator is not supported yet.");
-        }
-
         ProxyRouting.Validate(options.Proxy);
 
         if (options.ConnectTimeout <= TimeSpan.Zero && options.ConnectTimeout != Timeout.InfiniteTimeSpan)
@@ -71,7 +66,7 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
         };
 
         _logger = options.LoggerFactory?.CreateLogger(Log.Category) ?? NullLogger.Instance;
-        _routing = new ProxyRouting(new TcpTransport(), options.Proxy, tls);
+        _routing = new ProxyRouting(new TcpTransport(options.DnsResolver, options.LocalAddress), options.Proxy, tls, options.TcpFingerprintApplicator);
         _pool = new ConnectionPool(profileSelector, tls, _routing, options.ConnectTimeout, _logger);
         _allowAutoRedirect = options.AllowAutoRedirect;
         _maxAutomaticRedirections = options.MaxAutomaticRedirections;

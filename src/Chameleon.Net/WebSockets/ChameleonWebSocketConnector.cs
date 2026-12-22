@@ -33,16 +33,12 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
     }
 
     /// <summary>Uses <see cref="ChameleonOptions.Proxy"/>, <see cref="ChameleonOptions.CertificateValidator"/>, <see cref="ChameleonOptions.ClientCertificates"/>,
-    /// <see cref="ChameleonOptions.ClientCertificateSelector"/>, <see cref="ChameleonOptions.ConnectTimeout"/>
-    /// and <see cref="ChameleonOptions.Cookies"/>; the profile is chosen per call.</summary>
+    /// <see cref="ChameleonOptions.ClientCertificateSelector"/>, <see cref="ChameleonOptions.ConnectTimeout"/>,
+    /// <see cref="ChameleonOptions.Cookies"/>, <see cref="ChameleonOptions.DnsResolver"/>, <see cref="ChameleonOptions.LocalAddress"/> and
+    /// <see cref="ChameleonOptions.TcpFingerprintApplicator"/>; the profile is chosen per call.</summary>
     public ChameleonWebSocketConnector(ChameleonOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        if (options.TcpFingerprintApplicator is not null)
-        {
-            throw new NotSupportedException("TcpFingerprintApplicator is not supported yet.");
-        }
-
         ProxyRouting.Validate(options.Proxy);
         var random = new Org.BouncyCastle.Security.SecureRandom();
         _tlsConnectionFactory = new BouncyCastleTlsConnectionFactory(
@@ -52,7 +48,7 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
             SessionCache = options.TlsSessionCache ?? new TlsSessionCache(),
             ClientCertificates = ClientCertificateSource.From(options),
         };
-        _routing = new ProxyRouting(new TcpTransport(), options.Proxy, _tlsConnectionFactory);
+        _routing = new ProxyRouting(new TcpTransport(options.DnsResolver, options.LocalAddress), options.Proxy, _tlsConnectionFactory, options.TcpFingerprintApplicator);
         _connectTimeout = options.ConnectTimeout;
         _cookies = options.Cookies;
         _logger = options.LoggerFactory?.CreateLogger(Log.Category) ?? NullLogger.Instance;

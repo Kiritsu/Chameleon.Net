@@ -56,7 +56,17 @@ public sealed class ChameleonOptions
     /// which a certificate was asked are not resumed, so that every new connection asks again.</para></summary>
     public ClientCertificateSelector? ClientCertificateSelector { get; set; }
 
-    /// <summary>Not supported yet; setting it throws.</summary>
+    /// <summary>Looks up host names, for example over DNS over HTTPS; the OS when null. Used for whatever this client connects to itself: the
+    /// target, or the proxy when there is one, and the target as well behind a plain <c>socks4</c> proxy. Other proxies resolve the target.</summary>
+    public IDnsResolver? DnsResolver { get; set; }
+
+    /// <summary>Local address to connect from, to targets and proxies alike, on a machine with several; the OS picks one when null.
+    /// Limits connections to its own address family.</summary>
+    public IPAddress? LocalAddress { get; set; }
+
+    /// <summary>Shapes each socket after <see cref="Profiles.ClientProfile.Transport"/> before it connects; not called for profiles without one.
+    /// <see cref="TtlFingerprintApplicator"/> does what managed sockets can. Behind a proxy only the proxy sees the result: the target sees
+    /// the proxy's own TCP stack.</summary>
     public ITcpFingerprintApplicator? TcpFingerprintApplicator { get; set; }
 
     public ILoggerFactory? LoggerFactory { get; set; }
