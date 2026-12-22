@@ -14,7 +14,7 @@ namespace Chameleon.Net.Http.Http2;
 /// pseudo-header order, HEADERS priority, HPACK representation, window updates — follows the profile.</summary>
 internal sealed class Http2Connection : IHttpConnection
 {
-    private static readonly FrozenSet<string> ConnectionSpecific = FrozenSet.Create(StringComparer.OrdinalIgnoreCase,
+    internal static readonly FrozenSet<string> ConnectionSpecific = FrozenSet.Create(StringComparer.OrdinalIgnoreCase,
         "Connection", "Keep-Alive", "Proxy-Connection", "Transfer-Encoding", "Upgrade", "Host", "TE");
 
     private static readonly PseudoHeader[] AllPseudoHeaders = [PseudoHeader.Method, PseudoHeader.Authority, PseudoHeader.Scheme, PseudoHeader.Path];
@@ -353,7 +353,7 @@ internal sealed class Http2Connection : IHttpConnection
 
     /// <summary>Chrome's crumbs (quiche <c>CookieToCrumbs</c>): the value trimmed of spaces and tabs, split on ';', each split dropping one
     /// following space.</summary>
-    private static IEnumerable<string> CookieCrumbs(string cookie) => cookie
+    internal static IEnumerable<string> CookieCrumbs(string cookie) => cookie
         .Trim(' ', '\t')
         .Split(';')
         .Select(static (crumb, index) => index > 0 && crumb.StartsWith(' ') ? crumb[1..] : crumb);

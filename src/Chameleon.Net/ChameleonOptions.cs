@@ -106,4 +106,13 @@ public sealed class ChameleonOptions
     /// public name: a validator that accepts anything lets anyone on the path turn it off. Proxied connections are looked up too, without going
     /// through <see cref="Proxy"/>.</para></summary>
     public IEchConfigProvider? EchConfigProvider { get; set; }
+
+    /// <summary>Use HTTP/3 where the server offers it. Off by default, and only for profiles with an <see cref="Profiles.ClientProfile.Http3"/>
+    /// section: without one, what the client looks like over QUIC isn't known and TCP is used as always.
+    /// <para>As browsers do, the first requests to an https origin go over TCP; once a response announces HTTP/3 with <c>Alt-Svc</c>, later ones
+    /// use it, and TCP takes over after a moment where UDP is blocked. A request with <see cref="HttpRequestMessage.Version"/> 3.0 and
+    /// <see cref="HttpVersionPolicy.RequestVersionExact"/> uses HTTP/3 right away, without falling back.</para>
+    /// <para>Never used for requests that go through a proxy: UDP would go around it and show the server the real address. Nor for hosts whose name
+    /// <see cref="EchConfigProvider"/> encrypts, which HTTP/3 can't do yet. WebSockets always use TCP.</para></summary>
+    public bool EnableHttp3 { get; set; }
 }

@@ -8,7 +8,6 @@ namespace Chameleon.Net.Transport;
 /// a short head start over the next, and the first to connect wins. A dead address costs a fraction of a second, not the connect timeout.</summary>
 public sealed class TcpTransport : ITransport
 {
-    private readonly IPAddress? _localAddress;
     private readonly Action<Socket>? _configure;
 
     public TcpTransport()
@@ -26,12 +25,15 @@ public sealed class TcpTransport : ITransport
     private TcpTransport(IDnsResolver? resolver, IPAddress? localAddress, Action<Socket>? configure)
     {
         Resolver = resolver;
-        _localAddress = localAddress;
+        LocalAddress = localAddress;
         _configure = configure;
     }
 
     /// <summary>Null means the OS.</summary>
     internal IDnsResolver? Resolver { get; }
+
+    /// <summary>Null means the OS picks one.</summary>
+    internal IPAddress? LocalAddress { get; }
 
     /// <summary>RFC 8305's Connection Attempt Delay, at its recommended value. Settable for tests.</summary>
     internal TimeSpan AttemptDelay { get; init; } = TimeSpan.FromMilliseconds(250);
@@ -47,7 +49,7 @@ public sealed class TcpTransport : ITransport
 
     /// <summary>The same transport, shaping each socket after <paramref name="profile"/> before it connects.</summary>
     internal TcpTransport WithFingerprint(ITcpFingerprintApplicator applicator, TransportProfile profile) =>
-        new(Resolver, _localAddress, socket => applicator.Apply(socket, profile)) { AttemptDelay = AttemptDelay };
+        new(Resolver, LocalAddress, socket => applicator.Apply(socket, profile)) { AttemptDelay = AttemptDelay };
 
     /// <summary>Alternates address families, starting with that of the first address; otherwise keeps the resolver's order.</summary>
     internal static List<IPAddress> Interleave(IEnumerable<IPAddress> addresses)
@@ -66,7 +68,8 @@ public sealed class TcpTransport : ITransport
         return interleaved;
     }
 
-    private async Task<List<IPAddress>> AddressesAsync(DnsEndPoint endpoint, CancellationToken cancellationToken)
+    /// <summary>Where to try to connect, in order; never empty.</summary>
+    internal async Task<List<IPAddress>> AddressesAsync(DnsEndPoint endpoint, CancellationToken cancellationToken)
     {
         IReadOnlyList<IPAddress> found;
         if (IPAddress.TryParse(endpoint.Host, out var literal))
@@ -94,15 +97,15 @@ public sealed class TcpTransport : ITransport
             addresses.RemoveAll(address => address.AddressFamily != endpoint.AddressFamily);
         }
 
-        if (_localAddress is not null)
+        if (LocalAddress is not null)
         {
-            addresses.RemoveAll(address => address.AddressFamily != _localAddress.AddressFamily);
+            addresses.RemoveAll(address => address.AddressFamily != LocalAddress.AddressFamily);
         }
 
         return addresses.Count > 0
             ? addresses
             : throw new SocketException((int)SocketError.AddressFamilyNotSupported,
-                $"{endpoint.Host} has no address of the required family{(_localAddress is null ? string.Empty : $" to reach from {_localAddress}")}: {string.Join(", ", found)}.");
+                $"{endpoint.Host} has no address of the required family{(LocalAddress is null ? string.Empty : $" to reach from {LocalAddress}")}: {string.Join(", ", found)}.");
     }
 
     private async Task<Socket> RaceAsync(DnsEndPoint endpoint, List<IPAddress> addresses, CancellationToken cancellationToken)
@@ -163,9 +166,9 @@ public sealed class TcpTransport : ITransport
         {
             socket = new Socket(endpoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
             _configure?.Invoke(socket);
-            if (_localAddress is not null)
+            if (LocalAddress is not null)
             {
-                socket.Bind(new IPEndPoint(_localAddress, 0));
+                socket.Bind(new IPEndPoint(LocalAddress, 0));
             }
 
             await socket.ConnectAsync(endpoint, cancellationToken).ConfigureAwait(false);

@@ -4,6 +4,7 @@ using System.Diagnostics.Metrics;
 using System.Globalization;
 using Chameleon.Net.Http.Http1;
 using Chameleon.Net.Http.Http2;
+using Chameleon.Net.Http.Http3;
 
 namespace Chameleon.Net.Http;
 
@@ -118,7 +119,7 @@ internal static class RequestTelemetry
             { "server.port", origin.Port },
             { "url.scheme", origin.Scheme },
         };
-        if (connection switch { Http1Connection => "1.1", Http2Connection => "2", _ => null } is { } version)
+        if (connection switch { Http1Connection => "1.1", Http2Connection => "2", Http3Connection => "3", _ => null } is { } version)
         {
             tags.Add("network.protocol.version", version);
         }
