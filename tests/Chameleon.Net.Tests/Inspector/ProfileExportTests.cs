@@ -170,6 +170,117 @@ public sealed class ProfileExportTests
         }
     }
 
+    private static ClientProfile AndroidChrome(string userAgent = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36",
+        string mobile = "?1")
+    {
+        var desktop = BuiltInProfiles.Chrome159Linux;
+        return desktop with
+        {
+            Headers = desktop.Headers with
+            {
+                DefaultHeaders = Mobile(desktop.Headers.DefaultHeaders),
+                DefaultHeaderOverrides = desktop.Headers.DefaultHeaderOverrides!.ToDictionary(static o => o.Key, o => Mobile(o.Value)),
+            },
+        };
+
+        IReadOnlyDictionary<string, string> Mobile(IReadOnlyDictionary<string, string> headers) => headers.ToDictionary(static h => h.Key, h => h.Key switch
+        {
+            "User-Agent" => userAgent,
+            "sec-ch-ua-mobile" => mobile,
+            "sec-ch-ua-platform" => "\"Android\"",
+            _ => h.Value,
+        });
+    }
+
+    /// <summary>What the mobile captures propose: the profile says it came from an emulator, in its source and to the pull request.</summary>
+    [Fact]
+    public async Task EmulatorExportsSayWhereTheyCameFrom()
+    {
+        var directory = Directory.CreateTempSubdirectory("chameleon-export-");
+        try
+        {
+            var response = await ExportAsync(AndroidChrome(), new ExportSettings(directory.FullName, BuiltIn: true, Client: "Chrome", VirtualDevice: VirtualDevice.Emulator));
+            Assert.Equal(HttpStatusCode.OK, response.Status);
+
+            var source = await File.ReadAllTextAsync(Path.Combine(directory.FullName, "Chrome159Android.cs"), CancellationToken);
+            var alias = await File.ReadAllTextAsync(Path.Combine(directory.FullName, "Latest", "ChromeAndroid.cs"), CancellationToken);
+            var metadata = await File.ReadAllTextAsync(Path.Combine(directory.FullName, "Chrome159Android.json"), CancellationToken);
+
+            var profile = (ClientProfile)CompileAssembly(source, alias).GetType("Chameleon.Net.Profiles.BuiltInProfiles")!.GetProperty("ChromeAndroid")!.GetValue(null)!;
+            Assert.Equal(new ProfileIdentity("chrome_159_android", ClientPlatform.Android, "Chrome", "159"), profile.Identity);
+            Assert.Contains("Captured on an Android emulator, not on a phone", source, StringComparison.Ordinal);
+            Assert.Contains("Sec-Fetch-Site 'none', Sec-Fetch-User '?1'", source, StringComparison.Ordinal);
+            Assert.Contains("\"virtualDevice\": \"emulator\"", metadata, StringComparison.Ordinal);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    /// <summary>OkHttp uses the system's TLS library: the Android version is part of the profile's name, as in OkHttp4Android13.</summary>
+    [Fact]
+    public async Task SystemTlsClientsAreNamedAfterTheSystemVersion()
+    {
+        var directory = Directory.CreateTempSubdirectory("chameleon-export-");
+        try
+        {
+            await ExportAsync(BuiltInProfiles.OkHttp4Android13, new ExportSettings(directory.FullName, BuiltIn: true, Client: "OkHttp", Platform: ClientPlatform.Android,
+                Version: "4.12", PlatformVersion: "16", VirtualDevice: VirtualDevice.Emulator));
+
+            var source = await File.ReadAllTextAsync(Path.Combine(directory.FullName, "OkHttp4_12Android16.cs"), CancellationToken);
+            var alias = await File.ReadAllTextAsync(Path.Combine(directory.FullName, "Latest", "OkHttpAndroid.cs"), CancellationToken);
+            Assert.Contains("new ProfileIdentity(\"okhttp_4_12_android_16\", ClientPlatform.Android, \"OkHttp\", \"4.12\")", source, StringComparison.Ordinal);
+            Assert.Contains("OkHttpAndroid => OkHttp4_12Android16;", alias, StringComparison.Ordinal);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    /// <summary>A profile only an emulator matches is worse than none: no export, and the reason where the capture scripts look for it.</summary>
+    [Theory]
+    [InlineData("chacha", "-xts")]
+    [InlineData("model", "sdk_gphone64_x86_64")]
+    [InlineData("tablet", "isn't a phone's")]
+    public async Task WhatOnlyAnEmulatorSendsIsRefused(string tell, string reason)
+    {
+        var chrome = AndroidChrome();
+        var profile = tell switch
+        {
+            // BoringSSL's order without AES instructions.
+            "chacha" => chrome with { Tls = chrome.Tls with { CipherSuites = [4867, 4865, 4866, .. chrome.Tls.CipherSuites.Skip(3)] } },
+            "model" => AndroidChrome("Mozilla/5.0 (Linux; Android 16; sdk_gphone64_x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36"),
+            _ => AndroidChrome(mobile: "?0"),
+        };
+        var directory = Directory.CreateTempSubdirectory("chameleon-export-");
+        try
+        {
+            var response = await ExportAsync(profile, new ExportSettings(directory.FullName, BuiltIn: true, VirtualDevice: VirtualDevice.Emulator));
+
+            Assert.Equal(HttpStatusCode.Conflict, response.Status);
+            Assert.Contains(reason, response.Body, StringComparison.Ordinal);
+            Assert.Equal(["export-refused.txt"], directory.EnumerateFileSystemInfos().Select(static f => f.Name));
+            Assert.Equal(response.Body, await File.ReadAllTextAsync(Path.Combine(directory.FullName, "export-refused.txt"), CancellationToken));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    /// <summary>A navigation and a fetch(), then the export of everything seen.</summary>
+    private static async Task<(HttpStatusCode Status, string Body)> ExportAsync(ClientProfile profile, ExportSettings settings)
+    {
+        await using var server = await InspectorServer.StartAsync([new IPEndPoint(IPAddress.Loopback, 0), new IPEndPoint(IPAddress.IPv6Loopback, 0)], Certificate, settings);
+        using var client = Client(profile, new CookieContainer());
+        await SendAsync(client, HttpMethod.Get, $"https://localhost:{server.Port}/capture", RequestKind.Navigate);
+        await SendAsync(client, HttpMethod.Get, $"https://localhost:{server.Port}/capture/fetch", RequestKind.Fetch);
+        using var response = await client.GetAsync(new Uri($"https://localhost:{server.Port}/profile/all"), CancellationToken);
+        return (response.StatusCode, await response.Content.ReadAsStringAsync(CancellationToken));
+    }
+
     /// <summary>Go sorts its caller's headers: noted also when, as Go's, the profile has headers of its own for HTTP/1.1.</summary>
     [Fact]
     public async Task AClientThatReordersItsCallersHeadersIsNoted()

@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "Only these captures, as browser:os or tool:os separated by commas (e.g. chrome:windows,curl:linux). Empty: all."
+        description: "Only these captures, as browser:os or tool:os separated by commas (e.g. chrome:windows,curl:linux,okhttp:android,safari:ios). Empty: all."
         type: string
         default: ""
 
@@ -155,9 +155,66 @@ jobs:
           path: artifacts/profile-capture
           if-no-files-found: ignore
 
+  # Emulated phones. The exports say so, and need comparing with a real device before they are merged.
+  capture-mobile:
+    name: Capture ${{ matrix.client }} (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        # chrome is the one in the newest Android system image; chromium is Google's build of the current stable version.
+        # capture: the name for the "only" filter, when it isn't the client's.
+        include:
+          - { client: chrome, os: android, runner: ubuntu-latest }
+          - { client: chromium, os: android, runner: ubuntu-latest }
+          - { client: firefox, os: android, runner: ubuntu-latest }
+          - { client: okhttp4, capture: okhttp, os: android, runner: ubuntu-latest }
+          - { client: okhttp5, capture: okhttp, os: android, runner: ubuntu-latest }
+          # macos-latest still has Xcode 26, whose newest simulator is iOS 26.
+          - { client: safari, os: ios, runner: xcode-27 }
+    steps:
+      - name: Select
+        id: select
+        shell: pwsh
+        env:
+          ONLY: ${{ inputs.only }}
+          CAPTURE: ${{ matrix.capture || matrix.client }}:${{ matrix.os }}
+        run: |
+          $selected = [string]::IsNullOrWhiteSpace($env:ONLY) -or (($env:ONLY -split ',').Trim() -contains $env:CAPTURE)
+          "run=$($selected.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/checkout@v7
+        if: steps.select.outputs.run == 'true'
+
+      - uses: actions/setup-dotnet@v6
+        if: steps.select.outputs.run == 'true'
+        with:
+          global-json-file: global.json
+
+      - name: Capture on Android
+        if: steps.select.outputs.run == 'true' && matrix.os == 'android'
+        timeout-minutes: 40
+        shell: pwsh
+        run: ./eng/profile-capture/CaptureAndroid.ps1 -Client ${{ matrix.client }} -OutputDirectory artifacts/profile-capture
+
+      - name: Capture on iOS
+        if: steps.select.outputs.run == 'true' && matrix.os == 'ios'
+        timeout-minutes: 40
+        shell: pwsh
+        run: ./eng/profile-capture/CaptureIos.ps1 -OutputDirectory artifacts/profile-capture
+
+      # Uploaded even when the capture failed: the logs, the reports and the screenshot show why.
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.select.outputs.run == 'true'
+        with:
+          name: profile-${{ matrix.client }}-${{ matrix.os }}
+          path: artifacts/profile-capture
+          if-no-files-found: ignore
+
   propose:
     name: Propose new profiles
-    needs: [capture, capture-tool]
+    needs: [capture, capture-tool, capture-mobile]
     # Some captures failing shouldn't hold back the others.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest

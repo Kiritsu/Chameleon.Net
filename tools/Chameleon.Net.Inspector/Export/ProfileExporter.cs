@@ -66,9 +66,16 @@ internal static class ProfileExporter
         var identity = Identity(userAgent, settings);
         // Not observed (requests come one at a time): known from their sources.
         http2 = http2 with { ParallelConnects = userAgent?.Family == ClientFamily.OkHttp || identity.ClientFamily == "Go" };
+
+        var profile = new ClientProfile(identity, tls, http2, headers, webSocket);
+        if (settings?.VirtualDevice is { } device)
+        {
+            VirtualDeviceChecks.Run(profile, device, notes);
+        }
+
         return new ExportedProfile(
-            new ClientProfile(identity, tls, http2, headers, webSocket),
-            PascalCase($"{identity.ClientFamily}_{identity.Version}") + identity.Platform,
+            profile,
+            PascalCase($"{identity.ClientFamily}_{identity.Version}") + identity.Platform + settings?.PlatformVersion,
             PascalCase(identity.ClientFamily) + identity.Platform,
             notes,
             new ExportFingerprints(main.Fingerprint!.Ja4, main.Fingerprint.Ja3Hash, akamai));
@@ -568,7 +575,8 @@ internal static class ProfileExporter
             _ => ClientPlatform.Unknown,
         };
         var name = new StringBuilder();
-        foreach (var c in $"{product}_{version}_{platform}".ToLowerInvariant())
+        var platformVersion = settings?.PlatformVersion is { } os ? $"_{os}" : "";
+        foreach (var c in $"{product}_{version}_{platform}{platformVersion}".ToLowerInvariant())
         {
             name.Append(char.IsAsciiLetterOrDigit(c) ? c : '_');
         }

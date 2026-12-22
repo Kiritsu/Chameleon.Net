@@ -384,15 +384,23 @@ The `Profiles` workflow (`.github/workflows/profiles.yml`) runs every Monday:
 
    curl and wget are the versions the runner comes with. Libraries are captured with their default settings, which
    leave HTTP/2 off in `HttpClient` and httpx.
-3. Every version that isn't built in yet goes into one rolling pull request, on the `profiles/pending` branch
+3. It captures phones, simulated ones:
+   - on an Android emulator (`eng/profile-capture/CaptureAndroid.ps1`), the Chrome of the newest system image, Google's
+     Chromium build of the current stable version, Firefox, and OkHttp 4 and 5 in a small app built for it;
+   - on the iOS Simulator (`eng/profile-capture/CaptureIos.ps1`), Safari.
+
+   The clients are the real ones, but the device isn't: compare the JA4, the cipher order and the headers with a real phone's
+   before merging. The inspector refuses exports that couldn't come from a phone, and the pull request marks the others.
+4. Every version that isn't built in yet goes into one rolling pull request, on the `profiles/pending` branch
    (`eng/profile-capture/Propose.ps1`). Each profile is one commit that adds it, points its "latest" alias at it and
    updates [docs/profiles.md](docs/profiles.md), after the offline tests have put it through the inspector end to end; a
    profile that fails them is left out and fails the run. While the pull request is open, later runs add to it, so
    profile pull requests never conflict.
-4. The pull request description has a section per profile: the fingerprints, the inspector's findings, what the
+5. The pull request description has a section per profile: the fingerprints, the inspector's findings, what the
    capture couldn't observe, and the changes from the previous version. Nothing is merged without a review.
 
-It can also be started by hand from the Actions tab, for a subset of captures (`only: chrome:windows,curl:linux`).
+It can also be started by hand from the Actions tab, for a subset of captures (`only: chrome:windows,curl:linux`, or
+`only: okhttp:android,safari:ios` for phones).
 
 Setup:
 - Allow GitHub Actions to create pull requests (Settings → Actions → General → Workflow permissions).
