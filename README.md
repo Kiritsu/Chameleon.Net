@@ -120,6 +120,16 @@ using var request = new HttpRequestMessage(HttpMethod.Get, "https://example.com/
 request.Options.Set(ChameleonRequestOptions.Kind, RequestKind.Navigate); // default: Fetch
 ```
 
+They also tell the server where a request comes from. Name the page, and `Sec-Fetch-Site`, `Origin` and `Referer` follow from it
+as in the browser, again after every redirect:
+
+```csharp
+request.Options.Set(ChameleonRequestOptions.Initiator, new Uri("https://www.example.com/cart"));
+request.Options.Set(ChameleonRequestOptions.UserActivated, false); // a navigation made by script, not by a click
+```
+
+Without an initiator, a navigation counts as typed into the address bar and a fetch as same-origin.
+
 ### WebSockets
 
 ```csharp
@@ -175,6 +185,10 @@ var connector = new ChameleonWebSocketConnector(options);
 - **`Cookies`**: a `CookieContainer`, sent at the profile's position and filled from `Set-Cookie`.
 - **`MaxConnectionsPerServer`**: HTTP/1.1 connections in use at once per host and proxy. Unlimited by default; browsers use 6, but
   then every response has to be read to the end or disposed, or later requests wait.
+- **`RememberClientHints`**: sends the detailed client hints (`Sec-CH-UA-Arch`, ...) to origins that ask for them, as Chromium
+  browsers do. Off by default.
+- **`PublicSuffixRules`**: decides which hosts count as the same site for an `Initiator`. The built-in list is short; pass the lines
+  of the [Public Suffix List](https://publicsuffix.org) when that matters.
 - **`TlsSessionResumption`** (on by default) and **`TlsSessionCache`**: give the handler and the WebSocket connector
   the same cache and the WebSocket connection resumes the TLS session of earlier requests, as one OkHttpClient does.
 - **`CertificateValidator`**: defaults to the OS trust store, and requires a certificate meant for server authentication.

@@ -37,7 +37,7 @@ internal static class RequestTelemetry
     public static bool IsEnabled => Source.HasListeners() || Duration.Enabled || ActiveRequests.Enabled;
 
     /// <param name="uri">The request's absolute http(s) URI; <paramref name="send"/> may not change it.</param>
-    /// <param name="resendCount">How many redirects led to this request.</param>
+    /// <param name="resendCount">How many requests came before this one: redirects, and answers that asked for client hints.</param>
     public static async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Uri uri, int resendCount, Func<Task<HttpResponseMessage>> send)
     {
         var method = MethodName(request.Method.Method);

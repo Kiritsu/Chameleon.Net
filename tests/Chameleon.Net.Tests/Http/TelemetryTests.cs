@@ -66,6 +66,23 @@ public sealed class TelemetryTests
         Assert.Equal(ActivityStatusCode.Error, span.Status);
     }
 
+    [Fact]
+    public async Task ANavigationRepeatedForClientHintsGetsItsOwnSpan()
+    {
+        await using var server = new LoopbackHttpServer(static request => request.Path == "/start"
+            ? Reply.Status("302 Found", string.Empty, "Location: /end", "Accept-CH: Sec-CH-UA-Arch", "Critical-CH: Sec-CH-UA-Arch")
+            : Reply.Ok("done"));
+        using var spans = new SpanRecorder(server.Port);
+        using var client = new HttpClient(new ChameleonHttpMessageHandler(BuiltInProfiles.Chrome159Windows, new ChameleonOptions { RememberClientHints = true }));
+        using var request = new HttpRequestMessage(HttpMethod.Get, server.Url("/start"));
+        request.Options.Set(ChameleonRequestOptions.Kind, RequestKind.Navigate);
+
+        (await client.SendAsync(request, CancellationToken)).Dispose();
+
+        Assert.Equal([302, 302, 200], spans.Ended.Select(static span => span.GetTagItem("http.response.status_code")));
+        Assert.Equal([null, 1, 2], spans.Ended.Select(static span => span.GetTagItem("http.request.resend_count")));
+    }
+
     /// <summary>Like HttpClient's own handler: one span per request on the wire, so a redirect shows as two.</summary>
     [Fact]
     public async Task EachRedirectGetsItsOwnSpan()

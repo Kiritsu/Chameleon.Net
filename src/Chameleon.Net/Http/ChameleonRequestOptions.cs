@@ -28,4 +28,17 @@ public static class ChameleonRequestOptions
     /// and stored in it. A new, empty <see cref="CookieContainer"/> sends none.
     /// <code>request.Options.Set(ChameleonRequestOptions.Cookies, identity.Cookies);</code></summary>
     public static HttpRequestOptionsKey<CookieContainer> Cookies { get; } = new("Chameleon.Net.Cookies");
+
+    /// <summary>The page the request comes from, an absolute http or https URI: the one whose script calls fetch(), or whose link or form
+    /// starts a <see cref="RequestKind.Navigate"/>. Browser profiles derive <c>Sec-Fetch-Site</c>, <c>Origin</c> and <c>Referer</c> from it as
+    /// the browser would, again for every redirect; other profiles ignore it, and a header set on the request always wins. A fetch() counts as
+    /// <c>cors</c> unless the request sets <c>Sec-Fetch-Mode: no-cors</c>. Without it a navigation is one typed into the address bar, and a
+    /// fetch() claims to be same-origin.
+    /// <para>Whether another host is the same site takes the Public Suffix List: see <see cref="ChameleonOptions.PublicSuffixRules"/>.</para>
+    /// <code>request.Options.Set(ChameleonRequestOptions.Initiator, new Uri("https://www.example.com/cart"));</code></summary>
+    public static HttpRequestOptionsKey<Uri> Initiator { get; } = new("Chameleon.Net.Initiator");
+
+    /// <summary>Whether a click or a key press started the navigation, which <c>Sec-Fetch-User: ?1</c> tells. True by default; set it to false
+    /// for navigations made by script (<c>location.href = ...</c>) or by a meta refresh. Only matters to browsers that send that header.</summary>
+    public static HttpRequestOptionsKey<bool> UserActivated { get; } = new("Chameleon.Net.UserActivated");
 }
