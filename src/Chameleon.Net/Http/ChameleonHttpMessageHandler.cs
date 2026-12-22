@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using Chameleon.Net.Profiles;
 using Chameleon.Net.Tls;
@@ -14,6 +15,7 @@ namespace Chameleon.Net.Http;
 /// For https the profile's ALPN offer decides between HTTP/2 and HTTP/1.1, whatever <see cref="HttpRequestMessage.Version"/> says —
 /// the real client doesn't let the caller choose either. Plain http uses HTTP/1.1, or HTTP/2 with prior knowledge when the request
 /// asks for exactly version 2.0.</summary>
+/// <remarks>Emits OpenTelemetry-style traces and metrics, without ever adding trace headers to a request: see <see cref="ChameleonTelemetry"/>.</remarks>
 public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
 {
     private const int MaxAttempts = 5;
@@ -84,13 +86,26 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
         Shared = (tls, _routing, options.ConnectTimeout, _cookies, _logger);
     }
 
+    /// <summary>Synchronous <see cref="HttpClient.Send(HttpRequestMessage)"/>: runs the asynchronous path and blocks until the response headers are in.</summary>
+    /// <remarks>The calling thread is held for the whole exchange, connecting included, and thread-pool threads still complete the I/O:
+    /// a synchronous request costs more threads than <see cref="SendAsync"/>, not fewer, and many at once from pool threads can starve the
+    /// pool. Prefer the asynchronous methods where possible. Safe to call under a <see cref="SynchronizationContext"/> or a limited
+    /// <see cref="TaskScheduler"/>. The request content is serialized asynchronously, so content without synchronous support works too.</remarks>
+    protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        // The library never resumes on the caller's context, but the caller's HttpContent may, and that context is about to be blocked.
+        var free = SynchronizationContext.Current is null && TaskScheduler.Current == TaskScheduler.Default;
+        var sending = free ? SendAsync(request, cancellationToken) : Task.Run(() => SendAsync(request, cancellationToken), CancellationToken.None);
+        return sending.GetAwaiter().GetResult();
+    }
+
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         var kind = request.Options.TryGetValue(ChameleonRequestOptions.Kind, out var requestKind) ? requestKind : RequestKind.Fetch;
-        var response = await SendOnceAsync(request, kind, cancellationToken).ConfigureAwait(false);
+        var response = await SendObservedAsync(request, kind, resendCount: 0, cancellationToken).ConfigureAwait(false);
 
         for (var redirects = 0; _allowAutoRedirect && redirects < _maxAutomaticRedirections; redirects++)
         {
@@ -104,7 +119,7 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
             response.Dispose();
             Log.Redirecting(_logger, (int)response.StatusCode, target);
             PrepareRedirect(request, response.StatusCode, target);
-            response = await SendOnceAsync(request, kind, cancellationToken).ConfigureAwait(false);
+            response = await SendObservedAsync(request, kind, redirects + 1, cancellationToken).ConfigureAwait(false);
         }
 
         return response;
@@ -120,6 +135,16 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
 
         base.Dispose(disposing);
     }
+
+    /// <summary><see cref="SendOnceAsync"/>, with a span and metrics when somebody listens.</summary>
+    private Task<HttpResponseMessage> SendObservedAsync(HttpRequestMessage request, RequestKind kind, int resendCount, CancellationToken cancellationToken) =>
+        RequestTelemetry.IsEnabled && request.RequestUri is { IsAbsoluteUri: true, Scheme: "http" or "https" } uri
+            ? SendWithTelemetryAsync(request, uri, kind, resendCount, cancellationToken)
+            : SendOnceAsync(request, kind, cancellationToken);
+
+    /// <summary>Apart, so that the closure is only allocated when it is needed.</summary>
+    private Task<HttpResponseMessage> SendWithTelemetryAsync(HttpRequestMessage request, Uri uri, RequestKind kind, int resendCount, CancellationToken cancellationToken) =>
+        RequestTelemetry.SendAsync(request, uri, resendCount, () => SendOnceAsync(request, kind, cancellationToken));
 
     private async Task<HttpResponseMessage> SendOnceAsync(HttpRequestMessage request, RequestKind kind, CancellationToken cancellationToken)
     {
@@ -146,7 +171,15 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
         var refusals = 0;
         for (var attempt = 1; ; attempt++)
         {
-            var connection = await _pool.RentAsync(route, http2PriorKnowledge, HttpContentReplay.IsReplayable(request.Content), cancellationToken).ConfigureAwait(false);
+            var queuedAt = Stopwatch.GetTimestamp();
+            var renting = _pool.RentAsync(route, http2PriorKnowledge, HttpContentReplay.IsReplayable(request.Content), cancellationToken);
+            var queued = !renting.IsCompleted;
+            var connection = await renting.ConfigureAwait(false);
+            if (queued)
+            {
+                RequestTelemetry.LeftQueue(request, origin, connection, queuedAt);
+            }
+
             try
             {
                 response = await connection.SendAsync(request, kind, cookieHeader, cancellationToken).ConfigureAwait(false);

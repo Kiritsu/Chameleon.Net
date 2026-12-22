@@ -107,6 +107,8 @@ using var client = new HttpClient(new ChameleonHttpMessageHandler(BuiltInProfile
 var body = await client.GetStringAsync("https://example.com/");
 ```
 
+`client.Send` works too, but blocks its thread for the whole exchange and saves none: prefer the asynchronous methods.
+
 Headers you set on the request are kept; what the profile's client would add on its own (`User-Agent`,
 `Accept-Encoding`, ...) is added when missing, in the client's order. Responses are decompressed like the client
 would (gzip, deflate, br, zstd).
@@ -264,6 +266,27 @@ services.AddChameleonWebSocketConnector(); // ChameleonWebSocketConnector and IW
 - `UseChameleon` sets the handler lifetime to infinite. The handler closes idle connections itself (OkHttp's pool
   rules), and IHttpClientFactory's default two-minute rotation would throw away its connections, TLS sessions and
   cookies, which the real clients keep. Call `SetHandlerLifetime` afterwards to change it.
+
+### Telemetry
+
+The handler emits traces and metrics that follow OpenTelemetry's HTTP client conventions. .NET's own come from
+`SocketsHttpHandler`, so `AddHttpClientInstrumentation` doesn't see these; add their source and meter, both named `Chameleon.Net`:
+
+```csharp
+services.AddOpenTelemetry()
+    .WithTracing(tracing => tracing.AddSource(ChameleonTelemetry.ActivitySourceName))
+    .WithMetrics(metrics => metrics.AddMeter(ChameleonTelemetry.MeterName));
+```
+
+- No `traceparent` or other header is ever added to a request, since the real clients send none: a trace ends at this client.
+- Queries, user info and exception messages are left out.
+- The metrics are `http.client.request.duration`, `active_requests`, `open_connections`, `connection.duration` and
+  `request.time_in_queue`. WebSockets aren't reported.
+
+### Trimming and Native AOT
+
+Both packages work in trimmed and Native AOT apps, without warnings. BouncyCastle and ZstdSharp work there too, but aren't marked
+so by their authors: an app that sets `VerifyReferenceAotCompatibility` or `VerifyReferenceTrimCompatibility` is warned about them.
 
 ### Checking a fingerprint
 
