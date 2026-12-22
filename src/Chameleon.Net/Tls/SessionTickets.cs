@@ -23,8 +23,8 @@ internal sealed record SessionTicket(byte[] Identity, byte[] Psk, int PrfAlgorit
 /// through <see cref="ChameleonOptions.TlsSessionCache"/> to a <see cref="Http.ChameleonHttpMessageHandler"/> and a
 /// <see cref="WebSockets.ChameleonWebSocketConnector"/> to behave like a single OkHttpClient (one Conscrypt session cache) serving
 /// both REST calls and WebSockets.</summary>
-/// <remarks>Each ticket is used once, as BoringSSL (Chrome, Conscrypt) does. Tickets are also kept apart per profile instance (an ALPN
-/// variant made with WithAlpn counts as its original), so a ticket never links connections made under different profiles, even ones
+/// <remarks>Each ticket is used once, as BoringSSL (Chrome, Conscrypt) does. Tickets are also kept apart per profile (its WebSockets'
+/// ALPN variant included), so a ticket never links connections made under different profiles, even ones
 /// with identical ClientHellos such as Chromium and Edge; per certificate validator, because a resumed session skips certificate
 /// validation: a ticket obtained under a lax validator must not let a stricter one connect unchecked; per proxy (with its credentials),
 /// because a resumed session would tell the server that two exit addresses are the same client; and per client certificate configuration,
@@ -103,11 +103,11 @@ public sealed class TlsSessionCache
         }
     }
 
-    // TlsProfile equality compares its lists by reference, so distinct profile instances never share a key.
+    // Profile equality compares lists by reference, so distinct profiles never share a key.
     private static Key KeyOf(string host, int port, TlsProfile profile, IServerCertificateValidator validator, ProxyServer? proxy, object? clientIdentity) =>
         new(host, port, profile.SessionScope ?? profile, validator, proxy, clientIdentity);
 
-    private readonly record struct Key(string Host, int Port, TlsProfile Scope, IServerCertificateValidator Validator, ProxyServer? Proxy, object? ClientIdentity);
+    private readonly record struct Key(string Host, int Port, object Scope, IServerCertificateValidator Validator, ProxyServer? Proxy, object? ClientIdentity);
 
     private sealed class Entry
     {

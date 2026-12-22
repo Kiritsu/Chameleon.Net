@@ -9,7 +9,8 @@ namespace Chameleon.Net;
 /// <summary>Read once, when the handler is constructed.</summary>
 public sealed class ChameleonOptions
 {
-    /// <summary>Picks the profile for each new connection. Required unless the handler is given a single profile.</summary>
+    /// <summary>Picks the profile for each new connection. Required unless the handler is given a single profile.
+    /// <see cref="Http.ChameleonRequestOptions.Profile"/> replaces it for one request.</summary>
     public IProfileSelector? ProfileSelector { get; set; }
 
     /// <summary>HTTP proxies tunnel https and wss with CONNECT and receive plain http and ws requests in absolute form, as OkHttp does; SOCKS5 proxies natively
@@ -27,11 +28,18 @@ public sealed class ChameleonOptions
     /// <summary>TCP connect plus TLS handshake.</summary>
     public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>HTTP/1.1 connections in use at once to one origin (per proxy, and per profile when requests choose theirs); further requests
+    /// wait for one to finish, body included. Unlimited by default, like OkHttp's connection pool and <see cref="SocketsHttpHandler"/>.
+    /// Browsers use 6. HTTP/2 isn't affected: it shares one connection. Neither are WebSockets.</summary>
+    public int MaxConnectionsPerServer { get; set; } = int.MaxValue;
+
     public bool AllowAutoRedirect { get; set; } = true;
 
     public int MaxAutomaticRedirections { get; set; } = 20;
 
-    /// <summary>Null (the default) means no cookie handling, like OkHttp without a CookieJar.</summary>
+    /// <summary>Null (the default) means no cookie handling, like OkHttp without a CookieJar.
+    /// <see cref="Http.ChameleonRequestOptions.Cookies"/> and <see cref="WebSockets.ChameleonWebSocketOptions.Cookies"/> replace it for one
+    /// request or WebSocket.</summary>
     public CookieContainer? Cookies { get; set; }
 
     /// <summary>Defaults to <see cref="SystemCertificateValidator"/>.</summary>

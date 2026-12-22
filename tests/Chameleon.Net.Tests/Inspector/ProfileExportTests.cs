@@ -81,6 +81,8 @@ public sealed class ProfileExportTests
         // The export states the HPACK rules it saw; a profile without them has the defaults. HTTP/1.1 clients show none.
         var http2 = originalReports.Any(static r => r.Http!.Version == "2");
         Assert.Equal(http2 ? original.Http2.Hpack ?? new HpackProfile() : null, exported.Http2.Hpack);
+        // Known by the client's name rather than observed.
+        Assert.Equal(original.WebSocket.Http2, exported.WebSocket.Http2);
         Assert.Equal(originalReports.Count, exportedReports.Count);
         foreach (var (expected, actual) in originalReports.Zip(exportedReports))
         {

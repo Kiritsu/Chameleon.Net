@@ -58,6 +58,54 @@ internal sealed class Http2ResponseBodyStream(Http2Stream stream) : Stream
     }
 }
 
+/// <summary>Both directions of an extended CONNECT stream (RFC 8441). Every write is sent right away in DATA frames of its own.</summary>
+internal sealed class Http2TunnelStream(Http2Stream stream) : Stream
+{
+    private int _disposed;
+
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => true;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+        stream.Connection.ReadBodyAsync(stream, buffer, cancellationToken);
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+        ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+    public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
+
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+        new(stream.Connection.SendDataAsync(stream, buffer, endStream: false, cancellationToken));
+
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+        WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+    public override void Write(byte[] buffer, int offset, int count) => WriteAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
+
+    public override void Flush()
+    {
+    }
+
+    public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            stream.Connection.CloseTunnel(stream);
+        }
+
+        base.Dispose(disposing);
+    }
+}
+
 /// <summary>Buffers like OkHttp's FramingSink: full 16 KiB DATA frames while writing, the remainder with END_STREAM on completion
 /// (an empty DATA frame with END_STREAM when nothing is left).</summary>
 internal sealed class Http2RequestBodyStream(Http2Connection connection, Http2Stream stream) : Stream

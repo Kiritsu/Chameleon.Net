@@ -93,7 +93,7 @@ internal sealed class HpackEncoder(HpackIndexing indexing = HpackIndexing.OkHttp
         }
 
         var nameIndex = NameIndex(name);
-        if (name.StartsWith(':') && name != ":authority" && nameIndex > 0)
+        if (name.StartsWith(':') && name != ":authority")
         {
             WriteLiteral(block, nameIndex, 4, 0x00, name, value);
         }

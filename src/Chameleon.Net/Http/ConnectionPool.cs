@@ -10,7 +10,8 @@ using Microsoft.Extensions.Logging;
 
 namespace Chameleon.Net.Http;
 
-/// <summary>Per route (origin and proxy): one shared HTTP/2 connection, or a stack of idle HTTP/1.1 connections. ALPN decides which one a new connection becomes.</summary>
+/// <summary>Per route (origin, proxy and requested profile): one shared HTTP/2 connection, or a stack of idle HTTP/1.1 connections. ALPN
+/// decides which one a new connection becomes; until it has, the requests that need one wait for a single connect.</summary>
 internal sealed class ConnectionPool : IDisposable
 {
     /// <summary>OkHttp's ConnectionPool defaults. Servers usually drop idle connections sooner (60–75 s); a request that meets such a
@@ -18,6 +19,8 @@ internal sealed class ConnectionPool : IDisposable
     private static readonly TimeSpan KeepAlive = TimeSpan.FromMinutes(5);
 
     private const int MaxIdleConnections = 5;
+
+    private const int MaxHttp1Origins = 1024;
 
     private static readonly TimeSpan CleanupInterval = TimeSpan.FromSeconds(10);
 
@@ -30,6 +33,14 @@ internal sealed class ConnectionPool : IDisposable
     private readonly List<Http1Connection> _idleHttp1 = [];
     private readonly List<Http2Connection> _retiredHttp2 = [];
     private readonly ConcurrentDictionary<Route, Http2Connection> _http2 = new();
+    private readonly Dictionary<Route, PendingConnect> _pending = [];
+
+    /// <summary>Origins that chose HTTP/1.1 when offered HTTP/2: their requests don't wait to see what a connect negotiates.</summary>
+    private readonly ConcurrentDictionary<Origin, bool> _http1Origins = new();
+    private readonly ConnectionSlots? _http1Slots;
+
+    /// <summary>Canceled by Dispose. Never disposed itself: connects in progress may still link to it, and it holds no timer.</summary>
+    private readonly CancellationTokenSource _shutdown = new();
     private readonly Timer _cleanup;
     private readonly IProfileSelector _profileSelector;
     private readonly ITlsConnectionFactory _tlsConnectionFactory;
@@ -38,8 +49,12 @@ internal sealed class ConnectionPool : IDisposable
     private readonly ILogger _logger;
     private volatile bool _disposed;
 
-    public ConnectionPool(IProfileSelector profileSelector, ITlsConnectionFactory tlsConnectionFactory, ProxyRouting routing, TimeSpan connectTimeout, ILogger logger)
+    /// <param name="maxHttp1Connections">In use at once, per route. <see cref="int.MaxValue"/>: no limit.</param>
+    public ConnectionPool(
+        IProfileSelector profileSelector, ITlsConnectionFactory tlsConnectionFactory, ProxyRouting routing, TimeSpan connectTimeout, ILogger logger,
+        int maxHttp1Connections = int.MaxValue)
     {
+        _http1Slots = maxHttp1Connections == int.MaxValue ? null : new ConnectionSlots(maxHttp1Connections);
         _profileSelector = profileSelector;
         _tlsConnectionFactory = tlsConnectionFactory;
         _routing = routing;
@@ -81,12 +96,46 @@ internal sealed class ConnectionPool : IDisposable
             }
         }
 
-        if (!http2PriorKnowledge && TakeIdle(route, replayable ? null : HealthyIdle) is { } idle)
+        ClientProfile? profile = null;
+        if (http2PriorKnowledge || (secure && !_http1Origins.ContainsKey(route.Origin) && !HasIdle(route)))
         {
-            return idle;
+            var pending = JoinPending(route);
+            if (pending is null)
+            {
+                profile = SelectProfile(route);
+                if (!profile.Http2.ParallelConnects && (http2PriorKnowledge || OffersHttp2(profile)))
+                {
+                    pending = JoinOrStartPending(route, profile, secure, http2PriorKnowledge);
+                }
+            }
+
+            if (pending is not null && await WaitForAsync(route, pending, cancellationToken).ConfigureAwait(false) is Http2Connection negotiated)
+            {
+                return negotiated;
+            }
         }
 
-        return await ConnectAsync(route, _profileSelector.SelectForConnection(route.Origin), secure, http2PriorKnowledge, cancellationToken).ConfigureAwait(false);
+        if (http2PriorKnowledge)
+        {
+            return await ConnectAsync(route, profile ?? SelectProfile(route), secure, http2PriorKnowledge, cancellationToken).ConfigureAwait(false);
+        }
+
+        return await RentHttp1Async(route, profile, secure, replayable, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>An open HTTP/2 connection that a WebSocket of this profile can use (RFC 8441): one opened for requests that asked for the
+    /// profile, or one the profile selector gave the same profile. The server must have announced extended CONNECT.</summary>
+    public Http2Connection? FindForWebSocket(Origin origin, ProxyServer? proxy, ClientProfile profile)
+    {
+        foreach (var route in (ReadOnlySpan<Route>)[new Route(origin, proxy, profile), new Route(origin, proxy)])
+        {
+            if (_http2.TryGetValue(route, out var connection) && connection is { IsReusable: true, SupportsExtendedConnect: true } && connection.Profile == profile)
+            {
+                return connection;
+            }
+        }
+
+        return null;
     }
 
     public void Dispose()
@@ -107,6 +156,149 @@ internal sealed class ConnectionPool : IDisposable
         foreach (var connection in connections)
         {
             connection.Dispose();
+        }
+
+        // After the flag: a connect that finishes anyway finds it set and closes its connection.
+        _shutdown.Cancel();
+    }
+
+    /// <summary>An idle connection, or a new one, once the route is under its connection limit.</summary>
+    /// <param name="profile">Already selected for this request, if it was; otherwise selected when a connection has to be opened.</param>
+    private async Task<IHttpConnection> RentHttp1Async(Route route, ClientProfile? profile, bool secure, bool replayable, CancellationToken cancellationToken)
+    {
+        var slot = _http1Slots is null ? null : await AcquireSlotAsync(_http1Slots, route, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            IHttpConnection connection = TakeIdle(route, replayable ? null : HealthyIdle)
+                ?? await ConnectAsync(route, profile ?? SelectProfile(route), secure, http2PriorKnowledge: false, cancellationToken).ConfigureAwait(false);
+            if (connection is Http1Connection http1 && slot is not null)
+            {
+                http1.HoldSlot(slot);
+                slot = null;
+            }
+
+            return connection;
+        }
+        finally
+        {
+            slot?.Dispose();
+        }
+    }
+
+    private async Task<IDisposable> AcquireSlotAsync(ConnectionSlots slots, Route route, CancellationToken cancellationToken)
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
+        try
+        {
+            return await slots.AcquireAsync(route, cancellation.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException exception)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw Disposed(exception);
+        }
+    }
+
+    private ClientProfile SelectProfile(Route route) => route.Profile ?? _profileSelector.SelectForConnection(route.Origin);
+
+    private static bool OffersHttp2(ClientProfile profile) => profile.Tls.Extensions.OfType<AlpnExtension>().Any(static alpn => alpn.Protocols.Contains("h2"));
+
+    private PendingConnect? JoinPending(Route route)
+    {
+        lock (_idleLock)
+        {
+            if (_pending.TryGetValue(route, out var pending))
+            {
+                pending.Waiters++;
+            }
+
+            return pending;
+        }
+    }
+
+    private PendingConnect JoinOrStartPending(Route route, ClientProfile profile, bool secure, bool http2PriorKnowledge)
+    {
+        lock (_idleLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_pending.TryGetValue(route, out var pending))
+            {
+                _pending[route] = pending = new PendingConnect();
+                var started = pending;
+                // Task.Run: connecting runs code that isn't ours (transports, factories), which must not happen under the lock.
+                pending.Connected = Task.Run(() => RunPendingAsync(route, started, profile, secure, http2PriorKnowledge), CancellationToken.None);
+                // When every request gave up, nobody else looks at the failure.
+                _ = pending.Connected.ContinueWith(
+                    static task => _ = task.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+
+            pending.Waiters++;
+            return pending;
+        }
+    }
+
+    private async Task<IHttpConnection> RunPendingAsync(Route route, PendingConnect pending, ClientProfile profile, bool secure, bool http2PriorKnowledge)
+    {
+        try
+        {
+            var connection = await ConnectAsync(route, profile, secure, http2PriorKnowledge, pending.Abandoned.Token).ConfigureAwait(false);
+            if (connection is Http1Connection http1)
+            {
+                // It can only serve one request: whichever takes it from the pool first. The others open their own.
+                Pool(http1);
+            }
+
+            return connection;
+        }
+        finally
+        {
+            RemovePending(route, pending);
+        }
+    }
+
+    /// <summary>Waits for the shared connect. A request that is canceled leaves the others waiting; the last one to leave stops the connect.</summary>
+    private async Task<IHttpConnection> WaitForAsync(Route route, PendingConnect pending, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await pending.Connected.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            bool abandoned;
+            lock (_idleLock)
+            {
+                abandoned = --pending.Waiters == 0 && !pending.Connected.IsCompleted;
+                if (abandoned)
+                {
+                    // Under the lock, so nobody joins a connect that is about to be canceled.
+                    RemovePending(route, pending);
+                }
+            }
+
+            if (abandoned)
+            {
+                await pending.Abandoned.CancelAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    private void RemovePending(Route route, PendingConnect pending)
+    {
+        lock (_idleLock)
+        {
+            if (_pending.TryGetValue(route, out var current) && current == pending)
+            {
+                _pending.Remove(route);
+            }
+        }
+    }
+
+    private bool HasIdle(Route route)
+    {
+        lock (_idleLock)
+        {
+            return _idleHttp1.Exists(connection => connection.Route == route);
         }
     }
 
@@ -139,13 +331,27 @@ internal sealed class ConnectionPool : IDisposable
         }
 
         broken.ForEach(static connection => connection.Dispose());
-        found?.MarkReused();
+        // One that a shared connect left here has carried no request: its failures aren't those of a stale connection.
+        if (found is { HasServed: true })
+        {
+            found.MarkReused();
+        }
+
         return found;
     }
 
     private void Release(Http1Connection connection)
     {
         connection.MarkIdle();
+        // Given back once the connection can be found, since the request waiting for the slot looks for an idle one first; but taken from it
+        // before, as whoever finds it brings a slot of its own.
+        var slot = connection.TakeSlot();
+        Pool(connection);
+        slot?.Dispose();
+    }
+
+    private void Pool(Http1Connection connection)
+    {
         bool pooled;
         var overLimit = false;
         lock (_idleLock)
@@ -227,7 +433,7 @@ internal sealed class ConnectionPool : IDisposable
 
     private async Task<IHttpConnection> ConnectAsync(Route route, ClientProfile profile, bool secure, bool http2PriorKnowledge, CancellationToken cancellationToken)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
         timeout.CancelAfter(_connectTimeout);
 
         var origin = route.Origin;
@@ -240,10 +446,11 @@ internal sealed class ConnectionPool : IDisposable
             var resumed = false;
             if (secure)
             {
-                var tls = await _tlsConnectionFactory.ConnectAsync(transport, origin.Host, origin.Port, profile.Tls, timeout.Token).ConfigureAwait(false);
+                var tls = await _tlsConnectionFactory.ConnectAsync(transport, origin.Host, origin.Port, profile.SessionTls(), timeout.Token).ConfigureAwait(false);
                 stream = tls.Stream;
                 protocol = tls.NegotiatedProtocol;
                 resumed = tls.SessionResumed;
+                RememberProtocol(origin, profile, protocol);
             }
             else
             {
@@ -274,6 +481,11 @@ internal sealed class ConnectionPool : IDisposable
                 throw exception as OperationCanceledException ?? new OperationCanceledException("Connecting was canceled.", exception, cancellationToken);
             }
 
+            if (_shutdown.IsCancellationRequested)
+            {
+                throw Disposed(exception);
+            }
+
             Log.ConnectFailed(_logger, origin.Host, origin.Port, exception);
 
             // A timed-out TLS handshake surfaces as an I/O error from the aborted stream, not as a cancellation.
@@ -297,34 +509,69 @@ internal sealed class ConnectionPool : IDisposable
         }
     }
 
-    /// <summary>Two requests may race to connect; the first HTTP/2 connection wins and the other is closed.</summary>
-    private Http2Connection Share(Route route, Http2Connection connection)
+    private void RememberProtocol(Origin origin, ClientProfile profile, string? protocol)
     {
-        Http2Connection? replaced = null;
-        var shared = _http2.AddOrUpdate(route, connection, (_, existing) =>
+        if (protocol == "h2")
         {
-            if (existing.IsReusable)
+            _http1Origins.TryRemove(origin, out _);
+        }
+        else if (OffersHttp2(profile))
+        {
+            // Only a hint, so forgetting them all now and then costs little.
+            if (_http1Origins.Count >= MaxHttp1Origins)
             {
-                return existing;
+                _http1Origins.Clear();
             }
 
-            replaced = existing;
-            return connection;
-        });
+            _http1Origins[origin] = true;
+        }
+    }
+
+    private static ObjectDisposedException Disposed(Exception reason) => new("The handler was disposed while the request waited for a connection.", reason);
+
+    /// <summary>With <see cref="Http2Profile.ParallelConnects"/> requests race to connect; the first HTTP/2 connection wins and the others are closed.</summary>
+    private Http2Connection Share(Route route, Http2Connection connection)
+    {
+        Http2Connection? shared;
+        lock (_idleLock)
+        {
+            if (_disposed)
+            {
+                shared = null;
+            }
+            else if (_http2.TryGetValue(route, out shared) && shared.IsReusable)
+            {
+                // Lost the race.
+            }
+            else
+            {
+                if (shared is not null)
+                {
+                    // The one it displaces is going away: keep tracking it so cleanup (or Dispose) closes it.
+                    _retiredHttp2.Add(shared);
+                }
+
+                _http2[route] = shared = connection;
+            }
+        }
 
         if (shared != connection)
         {
             connection.Dispose();
         }
-        else if (replaced is not null)
-        {
-            // The one it displaced is going away: keep tracking it so cleanup (or Dispose) closes it.
-            lock (_idleLock)
-            {
-                _retiredHttp2.Add(replaced);
-            }
-        }
 
-        return shared;
+        return shared ?? throw new ObjectDisposedException(nameof(ConnectionPool));
+    }
+
+    /// <summary>A connect that every request finding no connection to the route waits for, until it's known whether they can share it.</summary>
+    private sealed class PendingConnect
+    {
+        public Task<IHttpConnection> Connected { get; set; } = null!;
+
+        /// <summary>Canceled when no request waits for the connection any more.</summary>
+        public CancellationTokenSource Abandoned { get; } = new();
+
+        /// <summary>Guarded by the pool's lock.</summary>
+        public int Waiters { get; set; }
     }
 }

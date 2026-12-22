@@ -8,9 +8,10 @@ public sealed record TlsProfile(
     ExtensionShufflePolicy Shuffle,
     GreasePlacement Grease)
 {
-    /// <summary>The profile whose TLS sessions this one shares: set by <see cref="TlsProfileExtensions.WithAlpn"/>, so a WebSocket's
-    /// http/1.1-only variant resumes the sessions of the profile it was derived from.</summary>
-    internal TlsProfile? SessionScope { get; init; }
+    /// <summary>What this profile's TLS sessions belong to, itself when null. <see cref="TlsProfileExtensions.WithAlpn"/> keeps it, so a
+    /// WebSocket's http/1.1-only variant resumes the sessions of the profile it was derived from, and
+    /// <see cref="TlsProfileExtensions.SessionTls"/> sets it to the client profile.</summary>
+    internal object? SessionScope { get; init; }
 }
 
 public enum ExtensionShufflePolicy

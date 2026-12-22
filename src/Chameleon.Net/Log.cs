@@ -29,4 +29,10 @@ internal static partial class Log
 
     [LoggerMessage(EventId = 8, Level = LogLevel.Warning, Message = "WebSocket upgrade to {Uri} rejected with HTTP {Status}")]
     public static partial void WebSocketRejected(ILogger logger, Uri uri, int status);
+
+    [LoggerMessage(EventId = 14, Level = LogLevel.Debug, Message = "WebSocket to {Uri} opened over an existing HTTP/2 connection with profile {Profile}")]
+    public static partial void WebSocketMultiplexed(ILogger logger, Uri uri, string profile);
+
+    [LoggerMessage(EventId = 15, Level = LogLevel.Debug, Message = "WebSocket to {Uri} needs an HTTP/1.1 connection: {Reason}")]
+    public static partial void WebSocketNeedsConnection(ILogger logger, Uri uri, string reason);
 }

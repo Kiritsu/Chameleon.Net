@@ -114,7 +114,8 @@ public static partial class BuiltInProfiles
                 "Sec-WebSocket-Key", "Connection", "Cookie", "Sec-Fetch-Dest", "Sec-Fetch-Mode", "Sec-Fetch-Site", "Pragma", "Cache-Control", "Upgrade",
             ],
             PerMessageDeflateOffer: "permessage-deflate",
-            Alpn: ["http/1.1"]));
+            Alpn: ["http/1.1"],
+            Http2: WebSocketHttp2Profile.Firefox));
 
     private const string FirefoxUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:156.0) Gecko/20100101 Firefox/156.0";
 }

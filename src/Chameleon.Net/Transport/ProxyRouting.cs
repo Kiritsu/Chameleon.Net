@@ -102,7 +102,7 @@ internal sealed class ProxyRouting(
         applicator is not null && profile.Transport is { } fingerprint && direct is TcpTransport tcp ? tcp.WithFingerprint(applicator, fingerprint) : direct;
 
     private ITransport ToHttpProxy(ProxyServer server, ClientProfile profile) =>
-        server.Scheme == "https" ? new TlsTransport(Direct(profile), tlsConnectionFactory, profile.Tls) : Direct(profile);
+        server.Scheme == "https" ? new TlsTransport(Direct(profile), tlsConnectionFactory, profile.SessionTls()) : Direct(profile);
 
     private static NetworkCredential? Credentials(Uri proxyUri, IWebProxy source)
     {

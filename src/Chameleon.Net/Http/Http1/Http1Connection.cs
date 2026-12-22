@@ -15,6 +15,7 @@ internal sealed class Http1Connection : IHttpConnection
     private readonly ForwardProxy? _forwardProxy;
     private long _idleSince = Stopwatch.GetTimestamp();
     private bool _canReuse = true;
+    private IDisposable? _slot;
     private int _disposed;
 
     /// <param name="forwardProxy">Set when <paramref name="stream"/> goes to an HTTP proxy rather than the origin: requests then use the
@@ -40,7 +41,27 @@ internal sealed class Http1Connection : IHttpConnection
 
     public TimeSpan IdleTime => Stopwatch.GetElapsedTime(_idleSince);
 
-    public void MarkIdle() => _idleSince = Stopwatch.GetTimestamp();
+    /// <summary>False until a request was given the connection and returned it.</summary>
+    public bool HasServed { get; private set; }
+
+    public void MarkIdle()
+    {
+        HasServed = true;
+        _idleSince = Stopwatch.GetTimestamp();
+    }
+
+    /// <summary>The route's connection limit counts this connection until it's idle or closed.</summary>
+    public void HoldSlot(IDisposable slot)
+    {
+        Volatile.Write(ref _slot, slot);
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            TakeSlot()?.Dispose();
+        }
+    }
+
+    /// <summary>Whoever takes it gives it back.</summary>
+    public IDisposable? TakeSlot() => Interlocked.Exchange(ref _slot, null);
 
     public void MarkReused() => WasReused = true;
 
@@ -129,6 +150,7 @@ internal sealed class Http1Connection : IHttpConnection
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
             _stream.Dispose();
+            TakeSlot()?.Dispose();
         }
     }
 

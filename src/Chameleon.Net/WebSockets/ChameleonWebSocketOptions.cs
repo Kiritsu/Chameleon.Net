@@ -15,6 +15,10 @@ public sealed class ChameleonWebSocketOptions
     /// A <c>new WebProxy()</c> without an address connects directly.</summary>
     public IWebProxy? Proxy { get; set; }
 
+    /// <summary>The cookies for this connection, instead of <see cref="ChameleonOptions.Cookies"/>: sent with the handshake, and stored from
+    /// its response.</summary>
+    public CookieContainer? Cookies { get; set; }
+
     /// <summary>Zero (disabled) by default: OkHttp and browsers send no keep-alive frames unless configured to, and unsolicited ones are observable.</summary>
     public TimeSpan KeepAliveInterval { get; set; } = TimeSpan.Zero;
 }
