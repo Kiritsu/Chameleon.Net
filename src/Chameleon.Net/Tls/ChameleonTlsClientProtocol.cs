@@ -15,6 +15,7 @@ internal sealed class ChameleonTlsClientProtocol : TlsClientProtocol
     private readonly SessionTicket? _resumption;
     private readonly Action<SessionTicket>? _onTicket;
     private bool _initialHelloSent;
+    private bool _clientEncryptedExtensionsSent;
     private TlsSecret? _resumptionMasterSecret;
 
     public ChameleonTlsClientProtocol(Stream stream, TlsProfile profile, IClientHelloEncoder encoder)
@@ -99,6 +100,17 @@ internal sealed class ChameleonTlsClientProtocol : TlsClientProtocol
         transcript.Update(message, 0, truncatedLength);
         var binder = Tls13Resumption.Binder(Context.Crypto, ticket.Psk, ticket.CryptoHashAlgorithm, transcript.CalculateHash());
         binder.CopyTo(message, message.Length - hashLength);
+    }
+
+    /// <summary>ClientEncryptedExtensions goes before the client's Certificate, as BoringSSL sends and expects it.</summary>
+    protected override void Send13CertificateMessage(Certificate certificate)
+    {
+        if (Peer is ProfileTlsClient { ClientCertificates: not null })
+        {
+            SendClientEncryptedExtensions();
+        }
+
+        base.Send13CertificateMessage(certificate);
     }
 
     /// <summary>resumption_master_secret needs the transcript through the client Finished, which only exists right after it is sent.</summary>
@@ -187,8 +199,9 @@ internal sealed class ChameleonTlsClientProtocol : TlsClientProtocol
     private void SendClientEncryptedExtensions()
     {
         var alps = _profile.Extensions.OfType<ApplicationSettingsExtension>().FirstOrDefault();
-        if (alps is not null && m_serverExtensions is not null && m_serverExtensions.ContainsKey(alps.Type))
+        if (!_clientEncryptedExtensionsSent && alps is not null && m_serverExtensions is not null && m_serverExtensions.ContainsKey(alps.Type))
         {
+            _clientEncryptedExtensionsSent = true;
             var message = ApplicationSettings.ClientEncryptedExtensions(alps.Type);
             HandshakeHash(this).Update(message, 0, message.Length);
             SafeWriteRecord(ContentType.handshake, message, 0, message.Length);

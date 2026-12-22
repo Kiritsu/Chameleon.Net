@@ -32,7 +32,8 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
     {
     }
 
-    /// <summary>Uses <see cref="ChameleonOptions.Proxy"/>, <see cref="ChameleonOptions.CertificateValidator"/>, <see cref="ChameleonOptions.ConnectTimeout"/>
+    /// <summary>Uses <see cref="ChameleonOptions.Proxy"/>, <see cref="ChameleonOptions.CertificateValidator"/>, <see cref="ChameleonOptions.ClientCertificates"/>,
+    /// <see cref="ChameleonOptions.ClientCertificateSelector"/>, <see cref="ChameleonOptions.ConnectTimeout"/>
     /// and <see cref="ChameleonOptions.Cookies"/>; the profile is chosen per call.</summary>
     public ChameleonWebSocketConnector(ChameleonOptions options)
     {
@@ -49,6 +50,7 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
         {
             ResumeSessions = options.TlsSessionResumption,
             SessionCache = options.TlsSessionCache ?? new TlsSessionCache(),
+            ClientCertificates = ClientCertificateSource.From(options),
         };
         _routing = new ProxyRouting(new TcpTransport(), options.Proxy, _tlsConnectionFactory);
         _connectTimeout = options.ConnectTimeout;

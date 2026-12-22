@@ -26,13 +26,16 @@ internal sealed class ProfileTlsClient : DefaultTlsClient
     /// the same, and <see cref="ChameleonTlsClientProtocol"/> rewrites the identity's age and computes the binder with the resumption label.</summary>
     public SessionTicket? Resumption { get; set; }
 
+    /// <summary>Answers the server's CertificateRequest; null sends no certificate.</summary>
+    public ClientCertificateAnswer? ClientCertificates { get; set; }
+
     public override IList<TlsPskExternal>? GetExternalPsks() =>
         Resumption is { } ticket ? [new BasicTlsPskExternal(ticket.Identity, Crypto.CreateSecret(ticket.Psk), ticket.PrfAlgorithm)] : null;
 
     public override short[] GetPskKeyExchangeModes() =>
         Find<PskKeyExchangeModesExtension>()?.Modes.Select(static mode => (short)mode).ToArray() ?? base.GetPskKeyExchangeModes();
 
-    public override TlsAuthentication GetAuthentication() => new ValidatingAuthentication(_certificateValidator, _serverName);
+    public override TlsAuthentication GetAuthentication() => new ValidatingAuthentication(_certificateValidator, _serverName, Crypto, ClientCertificates);
 
     public override int[] GetCipherSuites() => _profile.CipherSuites.Select(static suite => (int)suite).ToArray();
 
@@ -206,14 +209,19 @@ internal sealed class ProfileTlsClient : DefaultTlsClient
     {
         private readonly IServerCertificateValidator _validator;
         private readonly string _targetHost;
+        private readonly TlsCrypto _crypto;
+        private readonly ClientCertificateAnswer? _clientCertificates;
 
-        public ValidatingAuthentication(IServerCertificateValidator validator, string targetHost)
+        public ValidatingAuthentication(IServerCertificateValidator validator, string targetHost, TlsCrypto crypto, ClientCertificateAnswer? clientCertificates)
         {
             _validator = validator;
             _targetHost = targetHost;
+            _crypto = crypto;
+            _clientCertificates = clientCertificates;
         }
 
-        public TlsCredentials? GetClientCredentials(Org.BouncyCastle.Tls.CertificateRequest certificateRequest) => null;
+        public TlsCredentials? GetClientCredentials(Org.BouncyCastle.Tls.CertificateRequest certificateRequest) =>
+            _clientCertificates?.Answer(certificateRequest, _crypto);
 
         public void NotifyServerCertificate(TlsServerCertificate serverCertificate)
         {

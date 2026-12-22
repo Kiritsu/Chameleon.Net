@@ -67,6 +67,7 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
         {
             ResumeSessions = options.TlsSessionResumption,
             SessionCache = options.TlsSessionCache ?? new TlsSessionCache(),
+            ClientCertificates = ClientCertificateSource.From(options),
         };
 
         _logger = options.LoggerFactory?.CreateLogger(Log.Category) ?? NullLogger.Instance;

@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using Chameleon.Net.Tls;
 using Chameleon.Net.Transport;
 using Microsoft.Extensions.Logging;
@@ -35,6 +36,25 @@ public sealed class ChameleonOptions
 
     /// <summary>Defaults to <see cref="SystemCertificateValidator"/>.</summary>
     public IServerCertificateValidator? CertificateValidator { get; set; }
+
+    /// <summary>Certificates for servers that ask for one (mutual TLS), with an RSA or ECDSA private key. The first one meant for client
+    /// authentication that fits the server's signature algorithms and acceptable issuers is sent; if none does, the handshake goes on without
+    /// one and the server decides. Entries without a private key are taken as intermediate certificates, sent along where they belong.
+    /// Null or empty (the default) sends none.
+    /// <para>Any target that asks gets the certificate, redirects included: use <see cref="ClientCertificateSelector"/> to limit it to some
+    /// hosts. It is never offered to an <c>https</c> <see cref="Proxy"/>, unlike SocketsHttpHandler: it would tell the proxy who is
+    /// behind the connection. TLS 1.2 sends it unencrypted.</para>
+    /// <para>The key is used through .NET and never exported, so it can live in the Windows certificate store or an HSM. Keep the
+    /// certificates undisposed for as long as the handler or connector is in use. TLS sessions are only resumed with the same certificates.
+    /// The ClientHello doesn't change.</para></summary>
+    public X509Certificate2Collection? ClientCertificates { get; set; }
+
+    /// <summary>Picks the client certificate itself each time a target asks for one, instead of the automatic choice from
+    /// <see cref="ClientCertificates"/> (which then only provides the intermediate certificates). Returning null sends none; a certificate that
+    /// can't sign what the server accepts fails the handshake.
+    /// <para>Called once per connection, not per request, during the handshake and possibly from several connections at a time. Sessions for
+    /// which a certificate was asked are not resumed, so that every new connection asks again.</para></summary>
+    public ClientCertificateSelector? ClientCertificateSelector { get; set; }
 
     /// <summary>Not supported yet; setting it throws.</summary>
     public ITcpFingerprintApplicator? TcpFingerprintApplicator { get; set; }

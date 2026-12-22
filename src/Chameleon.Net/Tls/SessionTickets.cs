@@ -26,8 +26,9 @@ internal sealed record SessionTicket(byte[] Identity, byte[] Psk, int PrfAlgorit
 /// <remarks>Each ticket is used once, as BoringSSL (Chrome, Conscrypt) does. Tickets are also kept apart per profile instance (an ALPN
 /// variant made with WithAlpn counts as its original), so a ticket never links connections made under different profiles, even ones
 /// with identical ClientHellos such as Chromium and Edge; per certificate validator, because a resumed session skips certificate
-/// validation: a ticket obtained under a lax validator must not let a stricter one connect unchecked; and per proxy (with its credentials),
-/// because a resumed session would tell the server that two exit addresses are the same client.</remarks>
+/// validation: a ticket obtained under a lax validator must not let a stricter one connect unchecked; per proxy (with its credentials),
+/// because a resumed session would tell the server that two exit addresses are the same client; and per client certificate configuration,
+/// because a resumed session keeps the identity the client proved when it began.</remarks>
 public sealed class TlsSessionCache
 {
     private const int MaxTicketsPerKey = 8;
@@ -52,9 +53,10 @@ public sealed class TlsSessionCache
     }
 
     /// <param name="proxy">The proxy the connection went through; null when direct.</param>
-    internal void Add(string host, int port, TlsProfile profile, IServerCertificateValidator validator, SessionTicket ticket, ProxyServer? proxy = null)
+    /// <param name="clientIdentity"><see cref="ClientCertificateSource.SessionScope"/>; null without client certificates.</param>
+    internal void Add(string host, int port, TlsProfile profile, IServerCertificateValidator validator, SessionTicket ticket, ProxyServer? proxy = null, object? clientIdentity = null)
     {
-        var key = KeyOf(host, port, profile, validator, proxy);
+        var key = KeyOf(host, port, profile, validator, proxy, clientIdentity);
         lock (_lock)
         {
             if (!_entries.TryGetValue(key, out var entry))
@@ -76,9 +78,9 @@ public sealed class TlsSessionCache
         }
     }
 
-    internal SessionTicket? Take(string host, int port, TlsProfile profile, IServerCertificateValidator validator, ProxyServer? proxy = null)
+    internal SessionTicket? Take(string host, int port, TlsProfile profile, IServerCertificateValidator validator, ProxyServer? proxy = null, object? clientIdentity = null)
     {
-        var key = KeyOf(host, port, profile, validator, proxy);
+        var key = KeyOf(host, port, profile, validator, proxy, clientIdentity);
         lock (_lock)
         {
             if (!_entries.TryGetValue(key, out var entry))
@@ -102,10 +104,10 @@ public sealed class TlsSessionCache
     }
 
     // TlsProfile equality compares its lists by reference, so distinct profile instances never share a key.
-    private static Key KeyOf(string host, int port, TlsProfile profile, IServerCertificateValidator validator, ProxyServer? proxy) =>
-        new(host, port, profile.SessionScope ?? profile, validator, proxy);
+    private static Key KeyOf(string host, int port, TlsProfile profile, IServerCertificateValidator validator, ProxyServer? proxy, object? clientIdentity) =>
+        new(host, port, profile.SessionScope ?? profile, validator, proxy, clientIdentity);
 
-    private readonly record struct Key(string Host, int Port, TlsProfile Scope, IServerCertificateValidator Validator, ProxyServer? Proxy);
+    private readonly record struct Key(string Host, int Port, TlsProfile Scope, IServerCertificateValidator Validator, ProxyServer? Proxy, object? ClientIdentity);
 
     private sealed class Entry
     {

@@ -21,6 +21,9 @@ public sealed class BouncyCastleTlsConnectionFactory : ITlsConnectionFactory
     /// <summary>Where tickets are kept. Share one instance between factories to let their connections resume each other's sessions.</summary>
     public TlsSessionCache SessionCache { get; init => field = value ?? throw new ArgumentNullException(nameof(value)); } = new();
 
+    /// <summary>Answers servers that ask for a client certificate; null sends none.</summary>
+    internal ClientCertificateSource? ClientCertificates { get; init; }
+
     /// <summary>Profile-driven client hello, OS trust store validation.</summary>
     public BouncyCastleTlsConnectionFactory()
         : this(new SecureRandom())
@@ -49,6 +52,15 @@ public sealed class BouncyCastleTlsConnectionFactory : ITlsConnectionFactory
         _random = random;
     }
 
+    /// <summary>The same factory for connections that must not present the client certificates.</summary>
+    internal BouncyCastleTlsConnectionFactory WithoutClientCertificates() => ClientCertificates is null
+        ? this
+        : new BouncyCastleTlsConnectionFactory(_clientFactory, _encoder, _certificateValidator, _random)
+        {
+            ResumeSessions = ResumeSessions,
+            SessionCache = SessionCache,
+        };
+
     public async Task<TlsConnection> ConnectAsync(ITransport transport, string host, int port, TlsProfile profile, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(transport);
@@ -58,7 +70,7 @@ public sealed class BouncyCastleTlsConnectionFactory : ITlsConnectionFactory
         ArgumentNullException.ThrowIfNull(profile);
 
         var proxy = (transport as ProxiedTransport)?.Proxy;
-        var ticket = ResumeSessions && profile.Extensions.OfType<PskKeyExchangeModesExtension>().Any() ? SessionCache.Take(host, port, profile, _certificateValidator, proxy) : null;
+        var ticket = ResumeSessions && profile.Extensions.OfType<PskKeyExchangeModesExtension>().Any() ? SessionCache.Take(host, port, profile, _certificateValidator, proxy, ClientCertificates?.SessionScope) : null;
         try
         {
             return await HandshakeAsync(transport, host, port, profile, ticket, cancellationToken).ConfigureAwait(false);
@@ -84,7 +96,14 @@ public sealed class BouncyCastleTlsConnectionFactory : ITlsConnectionFactory
         try
         {
             var proxy = (transport as ProxiedTransport)?.Proxy;
-            Action<SessionTicket>? onTicket = ResumeSessions ? received => SessionCache.Add(host, port, profile, _certificateValidator, received, proxy) : null;
+            var clientCertificates = ClientCertificates?.ForConnection(host, port);
+            Action<SessionTicket>? onTicket = ResumeSessions ? received =>
+            {
+                if (clientCertificates is not { SessionIsReusable: false })
+                {
+                    SessionCache.Add(host, port, profile, _certificateValidator, received, proxy, ClientCertificates?.SessionScope);
+                }
+            } : null;
             // One set of GREASE values and one extension order per connection, so a retried ClientHello (after HelloRetryRequest) matches the first.
             var encoder = _encoder is ClientHelloEncoder shared ? shared.ForConnection() : _encoder;
             protocol = new ChameleonTlsClientProtocol(profile, encoder, ticket, onTicket);
@@ -92,6 +111,7 @@ public sealed class BouncyCastleTlsConnectionFactory : ITlsConnectionFactory
             if (client is ProfileTlsClient profileClient)
             {
                 profileClient.Resumption = ticket;
+                profileClient.ClientCertificates = clientCertificates;
             }
 
             // The handshake's socket reads honour the token; disposing the stream also covers transports that ignore it.
