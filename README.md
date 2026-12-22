@@ -48,7 +48,7 @@ A request goes through four layers. Each one is driven by the profile:
      tickets reused like BoringSSL does.
    - BouncyCastle runs in its non-blocking mode: Chameleon.Net reads and writes the socket with async I/O and hands
      the bytes to it. A connection waiting for data, such as an idle WebSocket, holds no thread.
-3. **HTTP**: HTTP/1.1 and HTTP/2 (with HPACK) are implemented here, not taken from .NET, so the profile controls the
+3. **HTTP**: HTTP/1.1, HTTP/2 (with HPACK) and HTTP/3 (with QUIC, opt-in) are implemented here, not taken from .NET, so the profile controls the
    HTTP/2 preface, stream priorities, pseudo-header order, first stream id, header order, casing and defaults per
    request kind. Connection pooling, redirects, cookies and decompression follow the emulated client (OkHttp's
    pool semantics for the OkHttp profile). Parallel requests to a new host wait for one connection and share it when it
@@ -196,12 +196,25 @@ var connector = new ChameleonWebSocketConnector(options);
   or ECDSA keys, which are never exported. Any target that asks gets one, redirects included; the selector can decide per host.
 - **`EchConfigProvider`**: encrypts the ClientHello, host name included, for servers that publish a key (Encrypted ClientHello),
   see [below](#encrypted-clienthello).
+- **`EnableHttp3`**: uses HTTP/3 where the server offers it, see [below](#http3).
 - **`DnsResolver`** and **`LocalAddress`**: look host names up your own way, such as DNS over HTTPS, and choose the local
   address to connect from. They apply to targets and proxies alike.
 - **`TcpFingerprintApplicator`**: shapes each socket after `ClientProfile.Transport` before it connects. `TtlFingerprintApplicator`
   sets the TTL. The built-in profiles have no `Transport`, so add one:
   `profile with { Transport = new TransportProfile(null, Ttl: 64, null, null) }`.
 - **`ConnectTimeout`**, **`AllowAutoRedirect`**, **`MaxAutomaticRedirections`**, **`LoggerFactory`**.
+
+### HTTP/3
+
+`EnableHttp3` works for profiles that say what their client looks like over QUIC (`ClientProfile.Http3`); so far only
+`Edge159Windows` does. Other profiles stay on TCP.
+
+- As in browsers, the first requests to a host go over TCP, and later ones over HTTP/3 once a response announced it with `Alt-Svc`.
+  Where UDP is blocked, TCP takes over after a moment.
+- A request with `Version = HttpVersion.Version30` and `VersionPolicy = HttpVersionPolicy.RequestVersionExact` uses HTTP/3 right away,
+  or fails.
+- Requests through a proxy never use it, since UDP would go around the proxy. Nor do WebSockets, nor hosts whose name
+  `EchConfigProvider` encrypts: over QUIC, only GREASE ECH is supported.
 
 ### Encrypted ClientHello
 
@@ -393,7 +406,8 @@ changing the machine. `./eng/profile-capture/CaptureTool.ps1 -Tool curl` does th
 
 ## Limitations
 
-- HTTP/3 and QUIC are not implemented.
+- HTTP/3 is opt-in and needs a profile with an `Http3` section, which only `Edge159Windows` has. There is no 0-RTT, no connection
+  migration and no real ECH over QUIC, and `TcpFingerprintApplicator` doesn't apply to it.
 - Delegated credentials (offered by the Firefox profile) are not supported if a server uses them.
 - TCP/IP-level fingerprints (window size, options) come from the OS, except the TTL (see `TcpFingerprintApplicator`). Behind a
   proxy, the target sees the proxy's.

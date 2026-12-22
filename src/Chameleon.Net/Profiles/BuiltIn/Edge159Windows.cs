@@ -9,6 +9,8 @@ public static partial class BuiltInProfiles
     /// <list type="bullet">
     /// <item>Seen: 4 TLS connection(s); Navigate over HTTP/2 (1), Fetch over HTTP/2 (2), WebSocket over HTTP/1.1 (3), Navigate over HTTP/1.1 (1), Fetch over HTTP/1.1 (1).</item>
     /// </list>
+    /// <para>HTTP/3 from Microsoft Edge 159.0.4402.72 on Windows 11, captured 2026-12-22 on loopback and decrypted with its key log: 10
+    /// connections. Not reproduced: 0-RTT, and the initial RTT (parameter 0x3127) sent to servers Edge connected to before.</para>
     /// </summary>
     public static ClientProfile Edge159Windows { get; } = new(
         Identity: new ProfileIdentity("edge_159_windows", ClientPlatform.Windows, "Edge", "159"),
@@ -121,5 +123,54 @@ public static partial class BuiltInProfiles
             ],
             PerMessageDeflateOffer: "permessage-deflate; client_max_window_bits",
             Alpn: ["http/1.1"],
-            Http2: WebSocketHttp2Profile.Chromium));
+            Http2: WebSocketHttp2Profile.Chromium))
+    {
+        Http3 = new Http3Profile(
+            Tls: new TlsProfile(
+                CipherSuites: [4865, 4866, 4867],
+                Extensions:
+                [
+                    new ServerNameExtension(),
+                    new SupportedGroupsExtension([0x11EC, 29, 23, 24]),
+                    new SignatureAlgorithmsExtension([0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201]),
+                    new AlpnExtension(["h3"]),
+                    new CompressCertificateExtension([2]),
+                    new SupportedVersionsExtension([0x0304]),
+                    new PskKeyExchangeModesExtension([1]),
+                    new KeyShareExtension([0x11EC, 29]),
+                    new QuicTransportParametersExtension(),
+                    new ApplicationSettingsExtension(["h3"], Codepoint: 17613),
+                    new EncryptedClientHelloGreaseExtension(),
+                ],
+                Shuffle: ExtensionShufflePolicy.Chrome,
+                Grease: GreasePlacement.None),
+            Quic: new QuicProfile(
+                TransportParameters:
+                [
+                    new QuicIntegerParameter(0x01, 30000),
+                    new QuicIntegerParameter(0x03, 1472),
+                    new QuicIntegerParameter(0x04, 15728640),
+                    new QuicIntegerParameter(0x05, 6291456),
+                    new QuicIntegerParameter(0x06, 6291456),
+                    new QuicIntegerParameter(0x07, 6291456),
+                    new QuicIntegerParameter(0x08, 100),
+                    new QuicIntegerParameter(0x09, 103),
+                    new QuicInitialSourceConnectionIdParameter(),
+                    new QuicVersionInformationParameter([1, 0x0A0A0A0A], Shuffle: true),
+                    new QuicIntegerParameter(0x20, 65536),
+                    new QuicRawParameter(0x3128, "ORIG"u8.ToArray()),
+                    new QuicGreaseParameter(),
+                ],
+                InitialPacket: new QuicInitialPacket(1250, QuicCryptoLayout.ChromiumChaos, PacketNumberLengths: [1, 2]),
+                ShuffleTransportParameters: true,
+                FirstPacketNumber: 1,
+                SharePacketNumbers: true,
+                OmitLastStreamLength: true),
+            Settings: [new Http3Setting(1, 65536), new Http3Setting(6, 262144), new Http3Setting(7, 100), new Http3Setting(0x33, 1), Http3Setting.Grease],
+            PseudoHeaderOrder: [PseudoHeader.Method, PseudoHeader.Authority, PseudoHeader.Scheme, PseudoHeader.Path],
+            Streams: [Http3StreamType.Control],
+            SplitCookies: true,
+            GreaseFrame: new Http3GreaseFrame(),
+            SendPriorityUpdates: true),
+    };
 }

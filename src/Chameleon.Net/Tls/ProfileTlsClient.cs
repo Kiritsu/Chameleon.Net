@@ -8,7 +8,7 @@ using Org.BouncyCastle.Tls.Crypto;
 namespace Chameleon.Net.Tls;
 
 /// <summary>Supplies ClientHello content to BouncyCastle from a <see cref="TlsProfile"/>. Wire order is not decided here.</summary>
-internal sealed class ProfileTlsClient : DefaultTlsClient
+internal class ProfileTlsClient : DefaultTlsClient
 {
     private readonly TlsProfile _profile;
     private readonly string _serverName;

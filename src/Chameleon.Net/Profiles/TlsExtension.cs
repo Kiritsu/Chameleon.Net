@@ -47,6 +47,10 @@ public sealed record ApplicationSettingsExtension(IReadOnlyList<string> Protocol
 public sealed record EncryptedClientHelloGreaseExtension(IReadOnlyList<ushort>? AeadIds = null, IReadOnlyList<int>? PayloadLengths = null)
     : TlsExtension(65037);
 
+/// <summary>Where the QUIC transport parameters go (RFC 9001 §8.2); <see cref="QuicProfile"/> says what is in them. Only for
+/// <see cref="Http3Profile.Tls"/>.</summary>
+public sealed record QuicTransportParametersExtension() : TlsExtension(57);
+
 public sealed record RenegotiationInfoExtension() : TlsExtension(65281);
 
 /// <summary>Placeholder; the concrete GREASE value is drawn at build time. <paramref name="Body"/> is sent as-is: BoringSSL sends its first GREASE extension empty and its second with one zero byte.</summary>

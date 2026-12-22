@@ -6,6 +6,9 @@ internal static class TlsProfileExtensions
     /// <see cref="TlsProfile"/> (made from each other with <c>with</c>) don't resume each other's.</summary>
     public static TlsProfile SessionTls(this ClientProfile profile) => profile.Tls with { SessionScope = profile };
 
+    /// <summary>The profile's ClientHello over QUIC, with sessions of the whole client profile too, but never TCP's.</summary>
+    public static TlsProfile QuicSessionTls(this ClientProfile profile) => profile.Http3!.Tls with { SessionScope = (profile, "quic") };
+
     /// <summary>Same ClientHello, different ALPN offer; an empty one sends no ALPN extension, as curl's WebSocket connections do. Profiles
     /// without an ALPN extension are returned unchanged. ALPS follows the offer, as in BoringSSL: it's sent only for offered protocols, so
     /// Chrome's WebSocket connections (ALPN <c>http/1.1</c> alone) carry no ALPS.</summary>

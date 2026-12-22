@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using Chameleon.Net.Http.Http3;
 using Chameleon.Net.Profiles;
 using Chameleon.Net.Tls;
 using Chameleon.Net.Transport;
@@ -14,7 +15,7 @@ namespace Chameleon.Net.Http;
 /// <code>using var client = new HttpClient(new ChameleonHttpMessageHandler(BuiltInProfiles.OkHttp4Android13));</code>
 /// For https the profile's ALPN offer decides between HTTP/2 and HTTP/1.1, whatever <see cref="HttpRequestMessage.Version"/> says —
 /// the real client doesn't let the caller choose either. Plain http uses HTTP/1.1, or HTTP/2 with prior knowledge when the request
-/// asks for exactly version 2.0.</summary>
+/// asks for exactly version 2.0. HTTP/3 is off unless <see cref="ChameleonOptions.EnableHttp3"/> is set.</summary>
 /// <remarks>Emits OpenTelemetry-style traces and metrics, without ever adding trace headers to a request: see <see cref="ChameleonTelemetry"/>.</remarks>
 public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
 {
@@ -23,6 +24,11 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
 
     private readonly ConnectionPool _pool;
     private readonly ProxyRouting _routing;
+
+    /// <summary>Null unless HTTP/3 is enabled.</summary>
+    private readonly Http3Pool? _http3;
+
+    internal Http3Pool? Http3 => _http3;
 
     internal ConnectionPool Pool => _pool;
 
@@ -79,8 +85,12 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
         };
 
         _logger = options.LoggerFactory?.CreateLogger(Log.Category) ?? NullLogger.Instance;
-        _routing = new ProxyRouting(new TcpTransport(options.DnsResolver, options.LocalAddress), options.Proxy, tls, options.TcpFingerprintApplicator);
+        var direct = new TcpTransport(options.DnsResolver, options.LocalAddress);
+        _routing = new ProxyRouting(direct, options.Proxy, tls, options.TcpFingerprintApplicator);
         _pool = new ConnectionPool(profileSelector, tls, _routing, options.ConnectTimeout, _logger, options.MaxConnectionsPerServer);
+        _http3 = options.EnableHttp3
+            ? new Http3Pool(_pool, profileSelector, new Http3Connector(tls, direct, random, _logger), options.ConnectTimeout, _logger)
+            : null;
         _fixedProfile = (profileSelector as FixedProfileSelector)?.Profile;
         _allowAutoRedirect = options.AllowAutoRedirect;
         _maxAutomaticRedirections = options.MaxAutomaticRedirections;
@@ -136,6 +146,7 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
         if (disposing && !_disposed)
         {
             _disposed = true;
+            _http3?.Dispose();
             _pool.Dispose();
         }
 
@@ -195,7 +206,10 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
         for (var attempt = 1; ; attempt++)
         {
             var queuedAt = Stopwatch.GetTimestamp();
-            var renting = _pool.RentAsync(route, http2PriorKnowledge, HttpContentReplay.IsReplayable(request.Content), cancellationToken);
+            var replayable = HttpContentReplay.IsReplayable(request.Content);
+            var renting = _http3 is not null && uri.Scheme == "https"
+                ? _http3.RentAsync(route, Http3Pool.IsRequired(request), replayable, cancellationToken)
+                : _pool.RentAsync(route, http2PriorKnowledge, replayable, cancellationToken);
             var queued = !renting.IsCompleted;
             var connection = await renting.ConfigureAwait(false);
             if (queued)
@@ -206,6 +220,7 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
             try
             {
                 response = await connection.SendAsync(request, kind, cookieHeader, cancellationToken).ConfigureAwait(false);
+                _http3?.Learn(route, connection, response);
                 break;
             }
             catch (StaleConnectionException exception)

@@ -4,6 +4,7 @@ using System.Diagnostics.Metrics;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.Versioning;
 using Chameleon.Net.Http;
 using Chameleon.Net.Profiles;
 using Chameleon.Net.Tests.Support;
@@ -206,6 +207,42 @@ public sealed class TelemetryTests
 
         // Only the first request had to wait for a connection.
         Assert.Equal(version, Assert.Single(metrics.Of("http.client.request.time_in_queue")).Tags["network.protocol.version"]);
+    }
+
+    [Fact]
+    [SupportedOSPlatform("windows")]
+    [SupportedOSPlatform("linux")]
+    [SupportedOSPlatform("macos")]
+    public async Task MetricsCoverHttp3()
+    {
+        await using var server = await KestrelHttp3Server.StartAsync(static app => app.MapGet("/", static () => "ok"));
+        using var metrics = new MetricRecorder(server.EndPoint.Port);
+        var options = new ChameleonOptions { EnableHttp3 = true, CertificateValidator = new TrustAnyCertificate() };
+        using (var client = new HttpClient(new ChameleonHttpMessageHandler(BuiltInProfiles.Chrome154Windows with { Http3 = Http3TestProfile.Http3() }, options)))
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, server.Url("/")) { Version = HttpVersion.Version30, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
+            (await client.SendAsync(request, CancellationToken)).Dispose();
+            var deadline = Stopwatch.StartNew();
+            while (metrics.Sum("http.client.open_connections", "idle") != 1 && deadline.Elapsed < TimeSpan.FromSeconds(5))
+            {
+                await Task.Delay(10, CancellationToken);
+            }
+
+            Assert.Equal(1, metrics.Sum("http.client.open_connections", "idle"));
+            Assert.Equal(0, metrics.Sum("http.client.open_connections", "active"));
+        }
+
+        var closing = Stopwatch.StartNew();
+        while (metrics.Of("http.client.connection.duration").Count == 0 && closing.Elapsed < TimeSpan.FromSeconds(5))
+        {
+            await Task.Delay(10, CancellationToken);
+        }
+
+        Assert.Equal(0, metrics.Sum("http.client.open_connections", "idle"));
+        foreach (var name in new[] { "http.client.request.duration", "http.client.request.time_in_queue", "http.client.connection.duration" })
+        {
+            Assert.Equal("3", Assert.Single(metrics.Of(name)).Tags["network.protocol.version"]);
+        }
     }
 
     [Fact]

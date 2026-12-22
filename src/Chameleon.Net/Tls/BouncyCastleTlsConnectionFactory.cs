@@ -11,7 +11,6 @@ public sealed class BouncyCastleTlsConnectionFactory : ITlsConnectionFactory
 {
     private readonly ITlsClientFactory _clientFactory;
     private readonly IClientHelloEncoder _encoder;
-    private readonly IServerCertificateValidator _certificateValidator;
     private readonly SecureRandom _random;
 
     /// <summary>Offer TLS 1.3 session tickets from earlier connections to the same host, as BoringSSL-based clients (Chrome, OkHttp on
@@ -20,6 +19,8 @@ public sealed class BouncyCastleTlsConnectionFactory : ITlsConnectionFactory
 
     /// <summary>Where tickets are kept. Share one instance between factories to let their connections resume each other's sessions.</summary>
     public TlsSessionCache SessionCache { get; init => field = value ?? throw new ArgumentNullException(nameof(value)); } = new();
+
+    internal IServerCertificateValidator CertificateValidator { get; }
 
     /// <summary>Answers servers that ask for a client certificate; null sends none.</summary>
     internal ClientCertificateSource? ClientCertificates { get; init; }
@@ -52,14 +53,14 @@ public sealed class BouncyCastleTlsConnectionFactory : ITlsConnectionFactory
 
         _clientFactory = clientFactory;
         _encoder = encoder;
-        _certificateValidator = certificateValidator;
+        CertificateValidator = certificateValidator;
         _random = random;
     }
 
     /// <summary>The same factory for connections that must not present the client certificates.</summary>
     internal BouncyCastleTlsConnectionFactory WithoutClientCertificates() => ClientCertificates is null
         ? this
-        : new BouncyCastleTlsConnectionFactory(_clientFactory, _encoder, _certificateValidator, _random)
+        : new BouncyCastleTlsConnectionFactory(_clientFactory, _encoder, CertificateValidator, _random)
         {
             ResumeSessions = ResumeSessions,
             SessionCache = SessionCache,
@@ -76,7 +77,7 @@ public sealed class BouncyCastleTlsConnectionFactory : ITlsConnectionFactory
 
         var ech = await EchConfigAsync(host, port, profile, cancellationToken).ConfigureAwait(false);
         var proxy = (transport as ProxiedTransport)?.Proxy;
-        var ticket = ResumeSessions && profile.Extensions.OfType<PskKeyExchangeModesExtension>().Any() ? SessionCache.Take(host, port, profile, _certificateValidator, proxy, ClientCertificates?.SessionScope) : null;
+        var ticket = ResumeSessions && profile.Extensions.OfType<PskKeyExchangeModesExtension>().Any() ? SessionCache.Take(host, port, profile, CertificateValidator, proxy, ClientCertificates?.SessionScope) : null;
         try
         {
             return await HandshakeAsync(transport, host, port, profile, ticket, ech, cancellationToken).ConfigureAwait(false);
@@ -109,7 +110,7 @@ public sealed class BouncyCastleTlsConnectionFactory : ITlsConnectionFactory
     }
 
     /// <summary>The config to encrypt the ClientHello with, or null for GREASE ECH.</summary>
-    private async Task<EchConfig?> EchConfigAsync(string host, int port, TlsProfile profile, CancellationToken cancellationToken)
+    internal async Task<EchConfig?> EchConfigAsync(string host, int port, TlsProfile profile, CancellationToken cancellationToken)
     {
         if (EchConfigProvider is null
             || IPAddress.TryParse(host, out _)
@@ -168,14 +169,14 @@ public sealed class BouncyCastleTlsConnectionFactory : ITlsConnectionFactory
             {
                 if (clientCertificates is not { SessionIsReusable: false })
                 {
-                    SessionCache.Add(host, port, profile, _certificateValidator, received, proxy, ClientCertificates?.SessionScope);
+                    SessionCache.Add(host, port, profile, CertificateValidator, received, proxy, ClientCertificates?.SessionScope);
                 }
             } : null;
             // One set of GREASE values and one extension order per connection, so a retried ClientHello (after HelloRetryRequest) matches the first.
             var encoder = _encoder is ClientHelloEncoder shared ? shared.ForConnection() : _encoder;
             var ech = echConfig is null ? null : new EchHandshake(echConfig, profile, _random);
             protocol = new ChameleonTlsClientProtocol(profile, encoder, ticket, onTicket) { Ech = ech };
-            var client = _clientFactory.Create(profile, host, new BcTlsCrypto(_random), _certificateValidator);
+            var client = _clientFactory.Create(profile, host, new BcTlsCrypto(_random), CertificateValidator);
             if (client is ProfileTlsClient profileClient)
             {
                 profileClient.Resumption = ticket;
