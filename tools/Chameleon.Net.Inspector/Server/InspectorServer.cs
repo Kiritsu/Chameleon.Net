@@ -273,7 +273,8 @@ internal sealed class InspectorServer : IAsyncDisposable
     public IReadOnlyList<ClientSnapshot> Clients => _clients.Snapshot();
 
     /// <summary>Routes: <c>/profiles</c> lists clients, <c>/profile</c> exports the caller's profile, <c>/profile/{id}</c> another
-    /// client's and <c>/profile/all</c> everything seen as one client's, <c>/capture</c> walks a browser through the requests an export needs. Everything else answers with its report.</summary>
+    /// client's and <c>/profile/all</c> everything seen as one client's, <c>/capture</c> walks a browser through the requests an export needs.
+    /// Exports are C#, or with <c>?format=json</c> the file <see cref="Profiles.JsonProfileSerializer"/> reads. Everything else answers with its report.</summary>
     private Func<RequestCapture, InspectorResponse> Responder(ConnectionCapture connection) => request =>
     {
         var path = request.Path.Split('?')[0];
@@ -298,13 +299,18 @@ internal sealed class InspectorServer : IAsyncDisposable
 
         if (path == "/profile" || path.StartsWith("/profile/", StringComparison.Ordinal))
         {
+            if (ExportFormat(request.Path) is not { } format)
+            {
+                return Text(400, "Unknown format: csharp (the default) or json.");
+            }
+
             var client = path == "/profile"
                 ? _clients.Find(connection.Remote.Address, request.Header("user-agent"))
                 : path == "/profile/all" ? _clients.Merged()
                 : int.TryParse(path["/profile/".Length..], out var id) ? _clients.Find(id) : null;
             return client is null
                 ? Text(404, "No such client yet. /profiles lists the clients seen.")
-                : Export(client);
+                : Export(client, format);
         }
 
         var report = _reports.Build(connection, request);
@@ -339,7 +345,16 @@ internal sealed class InspectorServer : IAsyncDisposable
             ? size
             : null;
 
-    private InspectorResponse Export(ClientSnapshot client)
+    /// <summary>The format an export's query asks for, or null when it isn't one.</summary>
+    private static string? ExportFormat(string pathAndQuery)
+    {
+        var query = pathAndQuery.IndexOf('?', StringComparison.Ordinal) is >= 0 and var start ? pathAndQuery[(start + 1)..] : "";
+        const string parameter = "format=";
+        var format = query.Split('&').LastOrDefault(static p => p.StartsWith(parameter, StringComparison.Ordinal))?[parameter.Length..] ?? "csharp";
+        return format is "csharp" or "json" ? format : null;
+    }
+
+    private InspectorResponse Export(ClientSnapshot client, string format)
     {
         ExportedProfile export;
         try
@@ -359,13 +374,29 @@ internal sealed class InspectorServer : IAsyncDisposable
         }
 
         var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        string[] provenance =
+        [
+            $"Exported by the Chameleon.Net Inspector on {today:yyyy-MM-dd} from {client.Address}.",
+            $"User-Agent: {client.UserAgent ?? "(none)"}",
+        ];
+        if (format == "json")
+        {
+            using var file = new MemoryStream();
+            try
+            {
+                Profiles.JsonProfileSerializer.Write(export.Profile, file, [.. provenance, .. export.Notes]);
+            }
+            catch (ArgumentException exception)
+            {
+                return Text(409, exception.Message);
+            }
+
+            return new InspectorResponse(200, "application/json; charset=utf-8", file.ToArray());
+        }
+
         var source = _export.BuiltIn
             ? ProfileSourceWriter.WriteBuiltIn(export, _export.Label ?? $"{export.Profile.Identity.ClientFamily} {export.Profile.Identity.Version} on {export.Profile.Identity.Platform}", today)
-            : ProfileSourceWriter.Write(export,
-            [
-                $"Exported by the Chameleon.Net Inspector on {today:yyyy-MM-dd} from {client.Address}.",
-                $"User-Agent: {client.UserAgent ?? "(none)"}",
-            ]);
+            : ProfileSourceWriter.Write(export, provenance);
 
         if (_export.Directory is { } directory)
         {

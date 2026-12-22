@@ -22,4 +22,6 @@
         <!-- HPACK for the inspector's HTTP/2 server. -->
         <InternalsVisibleTo Include="Chameleon.Net.Inspector" />
     </ItemGroup>
+
+    <Import Project="Profiles\BuiltIn\BuiltInProfileIndex.targets" />
 </Project>

@@ -315,6 +315,26 @@ services.AddOpenTelemetry()
 Both packages work in trimmed and Native AOT apps, without warnings. BouncyCastle and ZstdSharp work there too, but aren't marked
 so by their authors: an app that sets `VerifyReferenceAotCompatibility` or `VerifyReferenceTrimCompatibility` is warned about them.
 
+### Profiles by name and from files
+
+`ProfileRepository` finds the built-in profiles by name, `chrome_159_windows` or a "latest" alias such as `ChromeWindows`, and takes
+your own. `JsonProfileSerializer` reads and writes profiles as JSON, so a new one doesn't need a new build:
+
+```csharp
+var profiles = new ProfileRepository();
+using (var file = File.OpenRead("my-client.json"))
+{
+    profiles.Register(new JsonProfileSerializer().Read(file));
+}
+
+using var client = new HttpClient(new ChameleonHttpMessageHandler(profiles.Resolve("my_client")));
+```
+
+- A file says everything a profile does. Anything unknown, missing or impossible in it is an error that says where, since skipping it
+  would change the fingerprint.
+- Read a file once and keep the profile: connections and TLS sessions are shared per instance.
+- The [inspector](#inspector) exports clients in this format too.
+
 ### Checking a fingerprint
 
 `TlsFingerprinter.Compute(ClientHelloParser.Parse(bytes))` gives JA3, JA4 and JA4_r for a captured ClientHello
@@ -358,9 +378,10 @@ requests an export needs:
 - a navigation, a `fetch()` GET and POST, and a WebSocket over TLS;
 - a navigation and a `fetch()` over plain HTTP/1.1, for header casing and the headers sent only over HTTP/2.
 
-It ends on the exported profile, ready to copy or download. For other clients, such as an app on a phone, `/profiles`
+It ends on the exported profile, ready to copy or download, in C# or as JSON. For other clients, such as an app on a phone, `/profiles`
 lists every client seen (address and `User-Agent`), and `/profile/{id}` exports one of them. `/profile/all` exports
-everything seen as one client, for tools that change or omit their `User-Agent`. What a client didn't show is listed in
+everything seen as one client, for tools that change or omit their `User-Agent`. Add `?format=json` to any of them for the JSON
+file. What a client didn't show is listed in
 comments at the top of the file, for example no WebSocket or only one TLS connection (so Chrome's shuffle can't be
 detected). Review those before using the profile.
 

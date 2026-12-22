@@ -22,7 +22,7 @@ const string usage = """
       --log       Append every report to this file as one JSON line.
       --connection-log  Append every HTTP/2 connection, once closed, to this file: the frames after its first request (flow control).
 
-      --export-dir     Also save every /profile export there: <Profile>.cs, Latest/<Alias>.cs (builtin) and <Profile>.json.
+      --export-dir     Also save every C# /profile export there: <Profile>.cs, Latest/<Alias>.cs (builtin) and <Profile>.json.
       --export-format  standalone (default): a class to paste into a project. builtin: a BuiltInProfiles member and its alias.
       --export-client  Name the client instead of reading its User-Agent (Brave sends Chrome's).
       --export-platform  Windows, MacOS, Linux, Android or IOS, instead of the User-Agent's (tools don't name one).
@@ -40,6 +40,7 @@ const string usage = """
     Profile export: open https://localhost:<port>/capture in a browser to export it as a Chameleon.Net profile (C#).
     /profiles lists every client seen and /profile/<id> exports one of them, such as an app on a phone. /profile/all exports everything
     seen as one client's, for a tool that sends no User-Agent or changes it.
+    Add ?format=json to any of them for the JSON file JsonProfileSerializer loads at run time, instead of C# to compile.
     """;
 
 var port = 8443;

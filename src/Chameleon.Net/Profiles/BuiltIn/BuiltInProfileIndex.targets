@@ -1,0 +1,50 @@
+<Project>
+    <!-- Generates BuiltInProfileIndex, what ProfileRepository finds the built-in profiles by. It is read from the profiles' files at every
+         build, so a profile added by eng/profile-capture is there without being listed, and needs no reflection. Each file is named after
+         its one property; the files under Latest are the aliases. A repeated name fails the build. -->
+    <Target Name="GenerateBuiltInProfileIndex" BeforeTargets="BeforeCompile;CoreCompile">
+        <PropertyGroup>
+            <_BuiltInProfileIndex>$(IntermediateOutputPath)BuiltInProfileIndex.g.cs</_BuiltInProfileIndex>
+            <_ProfileIdentityPattern>new ProfileIdentity\(\s*"([^"]+)"</_ProfileIdentityPattern>
+        </PropertyGroup>
+        <ItemGroup>
+            <_BuiltInProfile Include="$(MSBuildThisFileDirectory)*.cs" />
+            <_BuiltInProfile>
+                <ProfileName>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('%(FullPath)')), $(_ProfileIdentityPattern)).Groups[1].Value)</ProfileName>
+            </_BuiltInProfile>
+            <_BuiltInProfileAlias Include="$(MSBuildThisFileDirectory)Latest\*.cs" />
+        </ItemGroup>
+        <Error Condition="'%(_BuiltInProfile.ProfileName)' == ''" Text="No ProfileIdentity name was found in %(_BuiltInProfile.FullPath)." />
+        <PropertyGroup>
+            <!-- %3B is a semicolon: a bare one would split the text into lines. -->
+            <_BuiltInProfileIndexSource>// &lt;auto-generated/&gt;
+#nullable enable
+namespace Chameleon.Net.Profiles%3B
+
+internal static class BuiltInProfileIndex
+{
+    public static string[] Names { get%3B } =
+    [
+@(_BuiltInProfile->'        "%(ProfileName)",', '%0A')
+    ]%3B
+
+    public static string[] Aliases { get%3B } =
+    [
+@(_BuiltInProfileAlias->'        "%(Filename)",', '%0A')
+    ]%3B
+
+    public static ClientProfile? Find(string name) => name switch
+    {
+@(_BuiltInProfile->'        "%(ProfileName)" => BuiltInProfiles.%(Filename),', '%0A')
+@(_BuiltInProfileAlias->'        "%(Filename)" => BuiltInProfiles.%(Filename),', '%0A')
+        _ => null,
+    }%3B
+}</_BuiltInProfileIndexSource>
+        </PropertyGroup>
+        <WriteLinesToFile File="$(_BuiltInProfileIndex)" Lines="$(_BuiltInProfileIndexSource)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+        <ItemGroup>
+            <Compile Include="$(_BuiltInProfileIndex)" />
+            <FileWrites Include="$(_BuiltInProfileIndex)" />
+        </ItemGroup>
+    </Target>
+</Project>
