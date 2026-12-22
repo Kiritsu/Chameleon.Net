@@ -67,9 +67,18 @@ internal static class RequestHeaderBuilder
             client.Add(new("Cookie", cookieHeader));
         }
 
+        IEnumerable<KeyValuePair<string, string>> defaults = headers.DefaultsFor(kind, http2);
+        var order = headers.OrderFor(kind);
+        if (BrowserRequestContext.Of(request) is { } context)
+        {
+            var completed = defaults.ToList();
+            order = context.Apply(request, profile, headers, completed, [.. caller, .. client], order);
+            defaults = completed;
+        }
+
         // Like OkHttp, only decode bodies transparently when the Accept-Encoding came from the client, not the caller.
         var transparentDecompression = false;
-        foreach (var (name, value) in headers.DefaultsFor(kind, http2))
+        foreach (var (name, value) in defaults)
         {
             if (Contains(caller, name) || Contains(client, name))
             {
@@ -81,7 +90,7 @@ internal static class RequestHeaderBuilder
         }
 
         return new RequestHeaderPlan(
-            HeaderOrdering.Order(caller, client, headers.OrderFor(kind), headers.Http1Casing, headers.OrderMode),
+            HeaderOrdering.Order(caller, client, order, headers.Http1Casing, headers.OrderMode),
             contentLength,
             chunked,
             transparentDecompression,

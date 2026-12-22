@@ -114,7 +114,10 @@ public static partial class BuiltInProfiles
                     ["Accept-Language"] = "en-US,en;q=0.9",
                 },
             },
-            Http2OnlyHeaders: ["Priority"]),
+            Http2OnlyHeaders: ["Priority"])
+        {
+            ClientHints = ChromeClientHints("156.0.8078.47", "\"Not:A-Brand\";v=\"8.0.0.0\", \"Chromium\";v=\"156.0.8078.47\", \"Google Chrome\";v=\"156.0.8078.47\"", "x86"),
+        },
         WebSocket: new WebSocketProfile(
             HandshakeHeaderOrder:
             [

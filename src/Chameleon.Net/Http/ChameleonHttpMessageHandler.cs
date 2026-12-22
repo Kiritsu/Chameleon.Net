@@ -34,6 +34,8 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
     private readonly bool _allowAutoRedirect;
     private readonly int _maxAutomaticRedirections;
     private readonly CookieContainer? _cookies;
+    private readonly PublicSuffixes _publicSuffixes;
+    private readonly ClientHintMemory? _clientHints;
     private readonly ILogger _logger;
     private volatile bool _disposed;
 
@@ -83,6 +85,8 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
         _allowAutoRedirect = options.AllowAutoRedirect;
         _maxAutomaticRedirections = options.MaxAutomaticRedirections;
         _cookies = options.Cookies;
+        _publicSuffixes = options.PublicSuffixRules is { } rules ? new PublicSuffixes(rules) : PublicSuffixes.Default;
+        _clientHints = options.RememberClientHints ? new ClientHintMemory() : null;
         Shared = (tls, _routing, options.ConnectTimeout, _cookies, _logger);
     }
 
@@ -105,7 +109,8 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         var kind = request.Options.TryGetValue(ChameleonRequestOptions.Kind, out var requestKind) ? requestKind : RequestKind.Fetch;
-        var response = await SendObservedAsync(request, kind, resendCount: 0, cancellationToken).ConfigureAwait(false);
+        var context = BrowserRequestContext.Attach(request, kind, _publicSuffixes, _clientHints);
+        var (response, sent) = await SendHopAsync(request, kind, context, sent: 0, cancellationToken).ConfigureAwait(false);
 
         for (var redirects = 0; _allowAutoRedirect && redirects < _maxAutomaticRedirections; redirects++)
         {
@@ -118,8 +123,9 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
 
             response.Dispose();
             Log.Redirecting(_logger, (int)response.StatusCode, target);
+            context?.Redirect(request.RequestUri!, target);
             PrepareRedirect(request, response.StatusCode, target);
-            response = await SendObservedAsync(request, kind, redirects + 1, cancellationToken).ConfigureAwait(false);
+            (response, sent) = await SendHopAsync(request, kind, context, sent, cancellationToken).ConfigureAwait(false);
         }
 
         return response;
@@ -146,6 +152,23 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
     private Task<HttpResponseMessage> SendWithTelemetryAsync(HttpRequestMessage request, Uri uri, RequestKind kind, int resendCount, CancellationToken cancellationToken) =>
         RequestTelemetry.SendAsync(request, uri, resendCount, () => SendOnceAsync(request, kind, cancellationToken));
 
+    /// <param name="sent">How many requests the caller's one took so far; returned with those of this hop added.</param>
+    private async Task<(HttpResponseMessage Response, int Sent)> SendHopAsync(
+        HttpRequestMessage request, RequestKind kind, BrowserRequestContext? context, int sent, CancellationToken cancellationToken)
+    {
+        var response = await SendObservedAsync(request, kind, sent++, cancellationToken).ConfigureAwait(false);
+        if (context is null || !context.LearnClientHints(request, response))
+        {
+            return (response, sent);
+        }
+
+        // Once per hop, as Chromium does: a server that keeps asking gets no third request.
+        response.Dispose();
+        response = await SendObservedAsync(request, kind, sent++, cancellationToken).ConfigureAwait(false);
+        context.LearnClientHints(request, response);
+        return (response, sent);
+    }
+
     private async Task<HttpResponseMessage> SendOnceAsync(HttpRequestMessage request, RequestKind kind, CancellationToken cancellationToken)
     {
         var uri = request.RequestUri;
@@ -159,7 +182,7 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
             throw new NotSupportedException($"The '{uri.Scheme}' scheme is not supported.");
         }
 
-        var origin = OriginOf(uri);
+        var origin = Origin.Of(uri);
         // Once per request and not per attempt: a replay goes through the same proxy. A redirect is a new target, so it asks again.
         var profile = request.Options.TryGetValue(ChameleonRequestOptions.Profile, out var requestProfile) && requestProfile != _fixedProfile ? requestProfile : null;
         var route = new Route(origin, _routing.Resolve(uri, request.Options.TryGetValue(ChameleonRequestOptions.Proxy, out var requestProxy) ? requestProxy : null), profile);
@@ -252,7 +275,7 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
 
     private static void PrepareRedirect(HttpRequestMessage request, HttpStatusCode status, Uri target)
     {
-        var crossOrigin = OriginOf(request.RequestUri!) != OriginOf(target);
+        var crossOrigin = Origin.Of(request.RequestUri!) != Origin.Of(target);
         request.RequestUri = target;
 
         if (BecomesGet(request.Method, status))
@@ -272,7 +295,6 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
         }
     }
 
-    private static Origin OriginOf(Uri uri) => new(uri.Scheme, HttpUris.ConnectHost(uri), HttpUris.Port(uri));
 
     private static FixedProfileSelector SingleProfile(ClientProfile profile, ChameleonOptions? options)
     {

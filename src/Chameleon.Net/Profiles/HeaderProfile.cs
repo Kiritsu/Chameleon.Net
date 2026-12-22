@@ -22,6 +22,12 @@ public sealed record HeaderProfile(
     /// put those first (the default without this entry); curl puts them after its own.</summary>
     public const string CallerHeaders = "*";
 
+    /// <summary>The high-entropy client hints the browser can send, by name, with their values as sent: <c>Sec-CH-UA-Full-Version-List</c>,
+    /// <c>-Full-Version</c>, <c>-Platform-Version</c>, <c>-Arch</c>, <c>-Bitness</c>, <c>-Model</c>, <c>-WoW64</c> and <c>-Form-Factors</c>. Sent to servers
+    /// that ask for them when <see cref="ChameleonOptions.RememberClientHints"/> is on; one without a value here is never sent. Null for
+    /// clients without client hints.</summary>
+    public IReadOnlyDictionary<string, string>? ClientHints { get; init; }
+
     /// <summary>The profile that applies to a connection of this protocol.</summary>
     public HeaderProfile Over(bool http2) => http2 ? this : Http1 ?? this;
 

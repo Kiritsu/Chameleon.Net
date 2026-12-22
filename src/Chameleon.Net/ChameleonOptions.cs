@@ -42,6 +42,17 @@ public sealed class ChameleonOptions
     /// request or WebSocket.</summary>
     public CookieContainer? Cookies { get; set; }
 
+    /// <summary>Remember the high-entropy client hints each origin asks for (<c>Accept-CH</c> on the response to a navigation over https or
+    /// to localhost) and send them on later navigations to it and same-origin fetches, as Chromium does; a <c>Critical-CH</c> repeats the
+    /// navigation. Only for profiles with <see cref="Profiles.HeaderProfile.ClientHints"/>. Off by default.</summary>
+    public bool RememberClientHints { get; set; }
+
+    /// <summary>Tells which hosts are the same site for <see cref="Http.ChameleonRequestOptions.Initiator"/>: rules in the format of the Public
+    /// Suffix List, so the lines of its <c>public_suffix_list.dat</c> as they are. Null (the default) uses a short built-in list of common
+    /// country suffixes (<c>co.uk</c>) and shared hosting domains (<c>github.io</c>). Under a suffix missing from it, unrelated sites are taken for
+    /// one (<c>same-site</c> instead of <c>cross-site</c>): give the full list when that matters. Replaces the built-in list.</summary>
+    public IEnumerable<string>? PublicSuffixRules { get; set; }
+
     /// <summary>Defaults to <see cref="SystemCertificateValidator"/>.</summary>
     public IServerCertificateValidator? CertificateValidator { get; set; }
 

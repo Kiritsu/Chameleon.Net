@@ -19,6 +19,7 @@
     <ItemGroup>
         <!-- What real browsers sent, as the inspector reported it. -->
         <None Include="Inspector\Captures\*.jsonl" CopyToOutputDirectory="PreserveNewest" />
+        <None Include="Http\Captures\*.txt" CopyToOutputDirectory="PreserveNewest" />
     </ItemGroup>
 
     <ItemGroup>
