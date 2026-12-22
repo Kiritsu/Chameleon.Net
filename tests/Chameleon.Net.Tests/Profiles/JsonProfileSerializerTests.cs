@@ -98,7 +98,9 @@ public sealed class JsonProfileSerializerTests
                 FirstPacketNumber: 7,
                 MinimumPacketNumberLength: 2,
                 SharePacketNumbers: true,
-                OmitLastStreamLength: true),
+                OmitLastStreamLength: true,
+                InitialRoundTripMilliseconds: 50,
+                SkipPacketNumberOnProbe: true),
             [new Http3Setting(1, 0), Http3Setting.Grease, new Http3Setting(0x33, 0x3FFFFFFFFFFFFFFF)],
             [PseudoHeader.Path, PseudoHeader.Scheme, PseudoHeader.Authority, PseudoHeader.Method],
             [Http3StreamType.QpackDecoder, Http3StreamType.Control, Http3StreamType.QpackEncoder],
@@ -336,6 +338,7 @@ public sealed class JsonProfileSerializerTests
     [InlineData("http3.quic.initialPacket.datagramSize", "1199", "$.http3.quic.initialPacket.datagramSize must be")]
     [InlineData("http3.quic.initialPacket.packetNumberLengths.1", "5", "$.http3.quic.initialPacket.packetNumberLengths[1] must be")]
     [InlineData("http3.quic.maximumDestinationConnectionIdLength", "8", "$.http3.quic.maximumDestinationConnectionIdLength must be")]
+    [InlineData("http3.quic.initialRoundTripMilliseconds", "0", "$.http3.quic.initialRoundTripMilliseconds must be")]
     [InlineData("http3.quic.firstPacketNumber", "-1", "$.http3.quic.firstPacketNumber must be")]
     public void InvalidOptionalPartsAreRefusedNamingThePath(string path, string? value, string expected) => IsRefused(Everything, path, value, expected);
 

@@ -277,8 +277,10 @@ internal sealed partial class QuicConnection
         level == QuicEncryptionLevel.Application ? _handshakeComplete : _levelKeys[(int)level] is not null;
 
     /// <summary>The number of the packet to be built next, those already waiting in the datagram counted in.</summary>
-    private long NextPacketNumber(QuicPacketSpace space) =>
-        _options.Quic.SharePacketNumbers ? _spaces.Max(static other => other.NextPacketNumber) + _pendingPackets.Count : space.NextPacketNumber;
+    private long NextPacketNumber(QuicPacketSpace space) => UnusedPacketNumber(space) + (_options.Quic.SharePacketNumbers ? _pendingPackets.Count : 0);
+
+    private long UnusedPacketNumber(QuicPacketSpace space) =>
+        _options.Quic.SharePacketNumbers ? _spaces.Max(static other => other.NextPacketNumber) : space.NextPacketNumber;
 
     private int PacketNumberLength(QuicPacketSpace space)
     {
@@ -378,36 +380,52 @@ internal sealed partial class QuicConnection
             WriteAck(space, ref writer, packet, now);
         }
 
-        while (mayElicit && writer.Remaining > 16 && space.CryptoSend.HasPending(long.MaxValue))
+        if (!mayElicit || writer.Remaining <= 16 || !space.CryptoSend.HasPending(long.MaxValue))
         {
-            var first = !space.CryptoSend.HasRetransmission;
-            if (space.Level == QuicEncryptionLevel.Initial
-                && writer.Position == 0
-                && space.CryptoSend.NextOffset == 0
-                && _options.Quic.InitialPacket.Crypto == QuicCryptoLayout.ChromiumChaos
-                && QuicInitialLayout.SplitAcrossPackets((int)space.CryptoSend.Length, writer.Remaining) is var (start, end))
-            {
-                (long Offset, int Length)[] ends = [(0, start), (space.CryptoSend.Length - end, end)];
-                space.CryptoSend.TakeEnds(start, end);
-                packet.Frames.AddRange(ends.Select(static piece => new QuicSentFrame(QuicSentFrameKind.Crypto, null, piece.Offset, piece.Length)));
-                packet.AckEliciting = true;
-                WriteLayout(space, ref writer, ends);
-                return;
-            }
+            return;
+        }
 
-            space.CryptoSend.TryTake(writer.Remaining - 9, long.MaxValue, out var offset, out var length, out _);
-            packet.Frames.Add(new(QuicSentFrameKind.Crypto, null, offset, length));
-            packet.AckEliciting = true;
+        var pieces = TakeCrypto(space, writer.Remaining, whole: writer.Position == 0);
+        packet.Frames.AddRange(pieces.Select(static piece => new QuicSentFrame(QuicSentFrameKind.Crypto, null, piece.Offset, piece.Length)));
+        packet.AckEliciting = true;
 
-            // The profile's layout covers packets with one CRYPTO frame and nothing else, but for what was lost in pieces.
-            if (space.Level == QuicEncryptionLevel.Initial && writer.Position == 0 && (first || !space.CryptoSend.HasRetransmission))
-            {
-                WriteLayout(space, ref writer, [(offset, length)]);
-                return;
-            }
+        // The profile's layout covers packets with nothing but CRYPTO frames, repeated ones included.
+        if (space.Level == QuicEncryptionLevel.Initial && writer.Position == 0)
+        {
+            WriteLayout(space, ref writer, pieces);
+            return;
+        }
 
+        foreach (var (offset, length) in pieces)
+        {
             WriteCrypto(space, ref writer, offset, length);
         }
+    }
+
+    /// <summary>Picks what a packet carries of the CRYPTO stream.</summary>
+    /// <param name="whole">Whether the packet has nothing else.</param>
+    private List<(long Offset, int Length)> TakeCrypto(QuicPacketSpace space, int room, bool whole)
+    {
+        var crypto = space.CryptoSend;
+        if (whole
+            && space.Level == QuicEncryptionLevel.Initial
+            && crypto.NextOffset == 0
+            && _options.Quic.InitialPacket.Crypto == QuicCryptoLayout.ChromiumChaos
+            && QuicInitialLayout.SplitAcrossPackets((int)crypto.Length, room) is var (start, end))
+        {
+            crypto.TakeEnds(start, end);
+            return [(0, start), (crypto.Length - end, end)];
+        }
+
+        var pieces = new List<(long Offset, int Length)>();
+        while (room > 16 && crypto.HasPending(long.MaxValue))
+        {
+            crypto.TryTake(room - 9, long.MaxValue, out var offset, out var length, out _);
+            pieces.Add((offset, length));
+            room -= QuicInitialLayout.CryptoOverhead(offset, length) + length;
+        }
+
+        return pieces;
     }
 
     private void WriteLayout(QuicPacketSpace space, ref QuicWriter writer, IEnumerable<(long Offset, int Length)> pieces)
@@ -1085,9 +1103,17 @@ internal sealed partial class QuicConnection
             return;
         }
 
-        space.Probes = _handshakeComplete ? 2 : 1;
-        foreach (var packet in space.Outstanding.Where(static packet => packet.AckEliciting).Take(2))
+        if (_options.Quic.SkipPacketNumberOnProbe)
         {
+            space.SkipTo(UnusedPacketNumber(space) + 1);
+        }
+
+        // One packet at a time during the handshake, each in turn and with the same bytes: what quiche does, and servers with little room
+        // for pieces of a ClientHello (LiteSpeed) give up on more.
+        space.Probes = _handshakeComplete ? 2 : 1;
+        foreach (var packet in space.Outstanding.Where(packet => packet.AckEliciting && (_handshakeComplete || !packet.Probed)).Take(space.Probes))
+        {
+            packet.Probed = true;
             foreach (var frame in packet.Frames)
             {
                 OnFrameLostLocked(space, frame);

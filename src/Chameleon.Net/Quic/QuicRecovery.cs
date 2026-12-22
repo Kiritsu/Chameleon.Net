@@ -18,7 +18,11 @@ internal enum QuicSentFrameKind
 /// <param name="Offset">Of the data; the largest packet number of an ACK; the sequence number of a RETIRE_CONNECTION_ID.</param>
 internal readonly record struct QuicSentFrame(QuicSentFrameKind Kind, QuicStream? Stream = null, long Offset = 0, int Length = 0, bool Fin = false);
 
-internal sealed record QuicSentPacket(long Number, long Time, int Size, bool AckEliciting, bool InFlight, List<QuicSentFrame> Frames);
+internal sealed record QuicSentPacket(long Number, long Time, int Size, bool AckEliciting, bool InFlight, List<QuicSentFrame> Frames)
+{
+    /// <summary>Its contents went out again in a probe, which is the one to repeat next.</summary>
+    public bool Probed { get; set; }
+}
 
 /// <summary>One packet number space (RFC 9000 §12.3): what was sent and received in it, and its CRYPTO stream.</summary>
 internal sealed class QuicPacketSpace(QuicEncryptionLevel level, long firstPacketNumber)
@@ -101,14 +105,18 @@ internal sealed class QuicPacketSpace(QuicEncryptionLevel level, long firstPacke
         _forgottenBelow = Math.Max(_forgottenBelow, packetNumber);
     }
 
-    public void OnSent(QuicSentPacket packet)
+    /// <summary>Passes over packet numbers that went to another space, or to none.</summary>
+    public void SkipTo(long packetNumber)
     {
-        for (; NextPacketNumber < packet.Number; NextPacketNumber++)
+        for (; NextPacketNumber < packetNumber; NextPacketNumber++)
         {
-            // Went to another space.
             _sent.Add(null);
         }
+    }
 
+    public void OnSent(QuicSentPacket packet)
+    {
+        SkipTo(packet.Number);
         NextPacketNumber = packet.Number + 1;
         _sent.Add(packet);
         if (packet.AckEliciting)
@@ -192,11 +200,9 @@ internal sealed class QuicPacketSpace(QuicEncryptionLevel level, long firstPacke
 }
 
 /// <summary>RFC 9002 §5: smoothed round-trip time, in microseconds.</summary>
-internal sealed class QuicRoundTripTime
+/// <param name="initial">kInitialRtt.</param>
+internal sealed class QuicRoundTripTime(long initial)
 {
-    /// <summary>kInitialRtt.</summary>
-    public const long Initial = 333_000;
-
     /// <summary>kGranularity.</summary>
     public const long Granularity = 1_000;
 
@@ -208,9 +214,9 @@ internal sealed class QuicRoundTripTime
 
     public long Latest { get; private set; }
 
-    public long Smoothed { get; private set; } = Initial;
+    public long Smoothed { get; private set; } = initial;
 
-    public long Variation { get; private set; } = Initial / 2;
+    public long Variation { get; private set; } = initial / 2;
 
     /// <summary>Probe timeout, without the peer's acknowledgement delay and before backoff.</summary>
     public long ProbeTimeout => Smoothed + Math.Max(4 * Variation, Granularity);

@@ -65,7 +65,7 @@ internal sealed partial class QuicConnection : IQuicTlsSink, IDisposable
     private readonly TaskCompletionSource _connected = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource<Exception> _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Channel<QuicStream> _incomingStreams = Channel.CreateUnbounded<QuicStream>();
-    private readonly QuicRoundTripTime _rtt = new();
+    private readonly QuicRoundTripTime _rtt;
     private readonly QuicCongestionController _congestion;
 
     private QuicApplicationKeys? _applicationKeys;
@@ -89,6 +89,7 @@ internal sealed partial class QuicConnection : IQuicTlsSink, IDisposable
         _sendBuffer = new byte[_maxDatagramSize];
         _plaintext = new byte[_local.MaxUdpPayloadSize];
         _congestion = new QuicCongestionController(_maxDatagramSize);
+        _rtt = new QuicRoundTripTime(options.Quic.InitialRoundTripMilliseconds * 1000L);
         _spaces =
         [
             new(QuicEncryptionLevel.Initial, options.Quic.FirstPacketNumber),
