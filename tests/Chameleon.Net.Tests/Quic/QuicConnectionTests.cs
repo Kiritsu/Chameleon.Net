@@ -279,15 +279,93 @@ public sealed class QuicConnectionTests
         Assert.Equal([9, 8, 7, 6], Ids(second).Destination);
         Assert.Equal("a token"u8.ToArray(), Ids(second).Token);
         Assert.Equal(1250, second.Length);
-        Assert.True(QuicPacketHeader.TryParse(second, 0, out var header));
-        var (client, _) = QuicKeyDerivation.InitialSecrets([9, 8, 7, 6]);
+        Assert.True(OpenInitial(second, [9, 8, 7, 6]).Number > 0);
+        Assert.False(connecting.IsCompleted);
+    }
+
+    /// <summary>As Edge 159 did when a server stayed silent: packets 1 and 2, then every 300, 600, 1200 ms one of them again, laid out
+    /// anew, a packet number left out before each.</summary>
+    [Fact]
+    public async Task RepeatsAnUnansweredClientHelloLikeChromium()
+    {
+        using var server = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var edge = BuiltInProfiles.Edge159Windows.Http3!;
+        var connecting = ConnectAsync((IPEndPoint)server.Client.LocalEndPoint!, edge.Quic, edge.Tls);
+
+        var packets = new List<(long Number, List<(long Start, long End)> Crypto, byte[] Payload)>();
+        var times = new List<TimeSpan>();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        byte[]? destination = null;
+        while (packets.Count < 5)
+        {
+            var datagram = (await server.ReceiveAsync(Cancellation)).Buffer;
+            times.Add(clock.Elapsed);
+            Assert.Equal(1250, datagram.Length);
+            destination ??= Ids(datagram).Destination;
+            var (number, payload) = OpenInitial(datagram, destination);
+            packets.Add((number, CryptoRanges(payload), payload));
+        }
+
+        Assert.Equal([1, 2, 4, 6, 8], packets.Select(static p => p.Number));
+        Assert.Equal(2, packets[0].Crypto.Count);
+        Assert.Equal(packets[0].Crypto, packets[2].Crypto);
+        Assert.Equal(packets[1].Crypto, packets[3].Crypto);
+        Assert.Equal(packets[0].Crypto, packets[4].Crypto);
+        Assert.NotEqual(packets[0].Payload, packets[2].Payload);
+
+        // Late is the machine's fault, early would be ours.
+        Assert.InRange((times[2] - times[1]).TotalMilliseconds, 250, 900);
+        Assert.True(times[3] - times[2] > TimeSpan.FromMilliseconds(500));
+        Assert.True(times[4] - times[3] > TimeSpan.FromMilliseconds(1000));
+        Assert.False(connecting.IsCompleted);
+    }
+
+    private static (long Number, byte[] Payload) OpenInitial(byte[] datagram, byte[] destinationConnectionId)
+    {
+        Assert.True(QuicPacketHeader.TryParse(datagram, 0, out var header));
+        var (client, _) = QuicKeyDerivation.InitialSecrets(destinationConnectionId);
         using var headerKey = new QuicHeaderKey(QuicCipherSuite.Aes128GcmSha256, client);
         using var key = new QuicPacketKey(QuicCipherSuite.Aes128GcmSha256, client);
-        var length = header.PacketNumberOffset + headerKey.Unprotect(second, header.PacketNumberOffset);
-        var number = QuicPacketHeader.ReadPacketNumber(second.AsSpan(header.PacketNumberOffset..length));
-        Assert.True(number > 0);
-        Assert.True(key.TryOpen(number, second.AsSpan(0, length), second.AsSpan(length..header.Length), new byte[1500]));
-        Assert.False(connecting.IsCompleted);
+        var length = header.PacketNumberOffset + headerKey.Unprotect(datagram, header.PacketNumberOffset);
+        var number = QuicPacketHeader.ReadPacketNumber(datagram.AsSpan(header.PacketNumberOffset..length));
+        var payload = new byte[header.Length - length - QuicPacketKey.TagLength];
+        Assert.True(key.TryOpen(number, datagram.AsSpan(0, length), datagram.AsSpan(length..header.Length), payload));
+        return (number, payload);
+    }
+
+    /// <summary>What the CRYPTO frames among PING and PADDING cover, joined where they touch.</summary>
+    private static List<(long Start, long End)> CryptoRanges(byte[] payload)
+    {
+        var frames = new List<(long Start, long End)>();
+        var reader = new QuicReader(payload);
+        while (reader.Remaining > 0)
+        {
+            var type = reader.ReadByte();
+            if (type == 0x06)
+            {
+                var offset = reader.ReadVarInt();
+                frames.Add((offset, offset + reader.ReadBytes(reader.ReadVarInt()).Length));
+            }
+            else
+            {
+                Assert.InRange(type, 0, 1);
+            }
+        }
+
+        var ranges = new List<(long Start, long End)>();
+        foreach (var (start, end) in frames.Order())
+        {
+            if (ranges.Count > 0 && ranges[^1].End == start)
+            {
+                ranges[^1] = (ranges[^1].Start, end);
+            }
+            else
+            {
+                ranges.Add((start, end));
+            }
+        }
+
+        return ranges;
     }
 
     [Theory]

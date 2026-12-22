@@ -13,6 +13,9 @@ namespace Chameleon.Net.Profiles;
 /// <param name="SharePacketNumbers">Number Initial, Handshake and 1-RTT packets in one sequence, as Chrome does, rather than each from
 /// <paramref name="FirstPacketNumber"/>.</param>
 /// <param name="OmitLastStreamLength">Let a packet's last STREAM frame run to its end without a length, as Chrome does.</param>
+/// <param name="InitialRoundTripMilliseconds">Assumed until the server's first answer: the ClientHello is repeated after three times as
+/// long, then twice that, and so on. RFC 9002 suggests 333; Chrome takes 100.</param>
+/// <param name="SkipPacketNumberOnProbe">Leave out a packet number before a packet repeated for want of an answer, as Chrome does.</param>
 public sealed record QuicProfile(
     IReadOnlyList<QuicTransportParameter> TransportParameters,
     QuicInitialPacket InitialPacket,
@@ -23,7 +26,9 @@ public sealed record QuicProfile(
     long FirstPacketNumber = 0,
     int MinimumPacketNumberLength = 1,
     bool SharePacketNumbers = false,
-    bool OmitLastStreamLength = false);
+    bool OmitLastStreamLength = false,
+    int InitialRoundTripMilliseconds = 333,
+    bool SkipPacketNumberOnProbe = false);
 
 /// <param name="DatagramSize">UDP payload of the datagrams carrying Initial packets, padding included (RFC 9000 requires 1200), and the
 /// largest datagram the connection sends.</param>

@@ -218,6 +218,7 @@ internal static class ProfileJsonValidator
         Require(quic.MinimumDestinationConnectionIdLength is >= 8 and <= 20, "$.http3.quic.minimumDestinationConnectionIdLength", "must be from 8 to 20");
         Require(quic.MaximumDestinationConnectionIdLength <= 20 && quic.MaximumDestinationConnectionIdLength >= quic.MinimumDestinationConnectionIdLength,
             "$.http3.quic.maximumDestinationConnectionIdLength", "must be from minimumDestinationConnectionIdLength to 20");
+        Require(quic.InitialRoundTripMilliseconds is >= 1 and <= 60_000, "$.http3.quic.initialRoundTripMilliseconds", "must be from 1 to 60000");
         Require(quic.FirstPacketNumber is >= 0 and <= MaxInt31, "$.http3.quic.firstPacketNumber", $"must be from 0 to {MaxInt31}");
     }
 

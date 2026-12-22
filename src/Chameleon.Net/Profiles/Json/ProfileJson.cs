@@ -176,7 +176,9 @@ internal sealed record QuicProfileJson(
     long FirstPacketNumber = 0,
     int MinimumPacketNumberLength = 1,
     bool SharePacketNumbers = false,
-    bool OmitLastStreamLength = false);
+    bool OmitLastStreamLength = false,
+    int InitialRoundTripMilliseconds = 333,
+    bool SkipPacketNumberOnProbe = false);
 
 internal sealed record QuicInitialPacketJson(int DatagramSize, QuicCryptoLayout Crypto = QuicCryptoLayout.InOrder, IReadOnlyList<int>? PacketNumberLengths = null);
 
