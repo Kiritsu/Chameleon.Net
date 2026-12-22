@@ -343,6 +343,35 @@ public sealed class ProfileExportTests
         Assert.Equal("firefox_156_windows", Compile(source).Identity.Name);
     }
 
+    /// <summary>The same profile as the C# export's, whichever way it is asked for.</summary>
+    [Fact]
+    public async Task AnyExportIsAlsoAvailableAsJson()
+    {
+        await using var server = await StartAsync();
+        using var client = Client(BuiltInProfiles.Chromium152Windows, new CookieContainer());
+        await SendAsync(client, HttpMethod.Get, $"https://localhost:{server.Port}/capture", RequestKind.Navigate);
+        await SendAsync(client, HttpMethod.Get, $"https://localhost:{server.Port}/capture/fetch", RequestKind.Fetch);
+        var id = Assert.Single(server.Clients).Id;
+
+        using var other = new HttpClient();
+        foreach (var path in new[] { $"/profile/{id}", "/profile/all" })
+        {
+            var compiled = Compile(await other.GetStringAsync(new Uri($"http://localhost:{server.Port}{path}?format=csharp"), CancellationToken));
+            using var response = await other.GetAsync(new Uri($"http://localhost:{server.Port}{path}?format=json"), CancellationToken);
+            Assert.Equal("application/json", response.Content.Headers.ContentType!.MediaType);
+            var json = await response.Content.ReadAsStringAsync(CancellationToken);
+            using var file = new MemoryStream(Encoding.UTF8.GetBytes(json));
+
+            ProfileAssert.Equal(compiled, new JsonProfileSerializer().Read(file));
+            Assert.Contains("No WebSocket handshake was seen", json, StringComparison.Ordinal);
+        }
+
+        var own = await SendAsync(client, HttpMethod.Get, $"https://localhost:{server.Port}/profile?format=json", RequestKind.Fetch);
+        Assert.Contains("\"name\": \"chrome_152_windows\"", own, StringComparison.Ordinal);
+        using var unknown = await other.GetAsync(new Uri($"http://localhost:{server.Port}/profile/{id}?format=xml"), CancellationToken);
+        Assert.Equal(HttpStatusCode.BadRequest, unknown.StatusCode);
+    }
+
     [Fact]
     public async Task ExportingAClientWithoutTlsExplainsWhy()
     {

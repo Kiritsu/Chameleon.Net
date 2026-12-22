@@ -59,7 +59,8 @@ internal static class CapturePages
         <body style="font-family: system-ui, sans-serif; margin: 2rem">
         <h1>Exported profile</h1>
         <p>Built from this browser's requests to the inspector. Read the comments at the top: they list what couldn't be observed.</p>
-        <p><button id="copy">Copy</button> <a id="download" download="ExportedProfile.cs" href="#">Download</a></p>
+        <p><button id="copy">Copy</button> <a id="download" download="ExportedProfile.cs" href="#">Download C#</a>
+        <button id="download-json">Download JSON</button> (loaded at run time, by <code>JsonProfileSerializer</code>)</p>
         <pre id="code" style="background: #f4f4f4; padding: 1rem; overflow: auto">Exporting…</pre>
         <script>
         (async () => {
@@ -69,6 +70,18 @@ internal static class CapturePages
           document.getElementById('code').textContent = code;
           document.getElementById('download').href = URL.createObjectURL(new Blob([code], { type: 'text/plain' }));
           document.getElementById('copy').onclick = () => navigator.clipboard.writeText(code);
+          document.getElementById('download-json').onclick = async () => {
+            const exported = await fetch('/profile?format=json');
+            if (!exported.ok) {
+              alert(await exported.text());
+              return;
+            }
+            const json = await exported.text();
+            const link = document.createElement('a');
+            link.href = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+            link.download = `${JSON.parse(json).identity.name}.json`;
+            link.click();
+          };
         })();
         </script>
         </body>
