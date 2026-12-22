@@ -13,6 +13,7 @@ internal sealed class Http1Connection : IHttpConnection
     private readonly HttpReadStream _stream;
     private readonly Action<Http1Connection> _release;
     private readonly ForwardProxy? _forwardProxy;
+    private readonly ConnectionTelemetry? _telemetry;
     private long _idleSince = Stopwatch.GetTimestamp();
     private bool _canReuse = true;
     private IDisposable? _slot;
@@ -27,6 +28,7 @@ internal sealed class Http1Connection : IHttpConnection
         Profile = profile;
         _stream = new HttpReadStream(stream);
         _release = release;
+        _telemetry = ConnectionTelemetry.Open(route.Origin, "1.1", idle: false);
     }
 
     public Route Route { get; }
@@ -48,7 +50,11 @@ internal sealed class Http1Connection : IHttpConnection
     {
         HasServed = true;
         _idleSince = Stopwatch.GetTimestamp();
+        ReportIdle(true);
     }
+
+    /// <summary>For the metrics alone: a shared connect leaves a connection in the pool before it served anything.</summary>
+    public void ReportIdle(bool idle) => _telemetry?.SetIdle(idle);
 
     /// <summary>The route's connection limit counts this connection until it's idle or closed.</summary>
     public void HoldSlot(IDisposable slot)
@@ -63,7 +69,11 @@ internal sealed class Http1Connection : IHttpConnection
     /// <summary>Whoever takes it gives it back.</summary>
     public IDisposable? TakeSlot() => Interlocked.Exchange(ref _slot, null);
 
-    public void MarkReused() => WasReused = true;
+    public void MarkReused()
+    {
+        WasReused = true;
+        ReportIdle(false);
+    }
 
     public async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, RequestKind kind, string? cookieHeader, CancellationToken cancellationToken)
     {
@@ -149,6 +159,7 @@ internal sealed class Http1Connection : IHttpConnection
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
+            _telemetry?.Closed();
             _stream.Dispose();
             TakeSlot()?.Dispose();
         }

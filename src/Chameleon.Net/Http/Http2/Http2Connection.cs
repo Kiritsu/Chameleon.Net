@@ -65,6 +65,7 @@ internal sealed class Http2Connection : IHttpConnection
     private int _headerBlockStreamId;
     private bool _headerBlockEndStream;
     private int _pushPromisedStreamId;
+    private ConnectionTelemetry? _telemetry;
 
     private Http2Connection(Route route, ClientProfile profile, Stream stream, ILogger logger)
     {
@@ -138,7 +139,9 @@ internal sealed class Http2Connection : IHttpConnection
         var connection = new Http2Connection(route, profile, stream, logger);
         await stream.WriteAsync(Preface(profile.Http2), cancellationToken).ConfigureAwait(false);
         await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-        _ = Task.Run(connection.ReadLoopAsync, CancellationToken.None);
+        connection._telemetry = ConnectionTelemetry.Open(route.Origin, "2", idle: true);
+        // Without the execution context: the connection outlives the request that opened it, whose Activity must not stay current here.
+        ThreadPool.UnsafeQueueUserWorkItem(static opened => _ = opened.ReadLoopAsync(), connection, preferLocal: false);
         return connection;
     }
 
@@ -996,6 +999,7 @@ internal sealed class Http2Connection : IHttpConnection
             return;
         }
 
+        _telemetry?.Closed();
         Log.Http2Closed(_logger, Origin.Host, reason);
         var error = new IOException("The HTTP/2 connection closed.", reason);
         foreach (var stream in _streams.Values)
@@ -1029,6 +1033,7 @@ internal sealed class Http2Connection : IHttpConnection
             if (_activeStreams < _peerMaxConcurrentStreams)
             {
                 _activeStreams++;
+                _telemetry?.SetIdle(false);
                 return;
             }
 
@@ -1071,6 +1076,7 @@ internal sealed class Http2Connection : IHttpConnection
             if (--_activeStreams == 0)
             {
                 _idleSince = Stopwatch.GetTimestamp();
+                _telemetry?.SetIdle(true);
             }
         }
     }
@@ -1085,6 +1091,7 @@ internal sealed class Http2Connection : IHttpConnection
                 if (waiter.TrySetResult())
                 {
                     _activeStreams++;
+                    _telemetry?.SetIdle(false);
                 }
             }
         }

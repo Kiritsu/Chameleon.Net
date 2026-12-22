@@ -245,6 +245,7 @@ internal sealed class ConnectionPool : IDisposable
             if (connection is Http1Connection http1)
             {
                 // It can only serve one request: whichever takes it from the pool first. The others open their own.
+                http1.ReportIdle(true);
                 Pool(http1);
             }
 
@@ -335,6 +336,10 @@ internal sealed class ConnectionPool : IDisposable
         if (found is { HasServed: true })
         {
             found.MarkReused();
+        }
+        else
+        {
+            found?.ReportIdle(false);
         }
 
         return found;
