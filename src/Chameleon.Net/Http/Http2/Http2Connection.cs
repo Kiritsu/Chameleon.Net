@@ -55,6 +55,7 @@ internal sealed class Http2Connection : IHttpConnection
     private int _connectionUnacknowledged;
     private long _connectionOutstanding;
     private long _lastConnectionWindowUpdate = Stopwatch.GetTimestamp();
+    private volatile bool _supportsExtendedConnect;
     private volatile bool _goingAway;
     private volatile bool _retired;
     private long _idleSince = Stopwatch.GetTimestamp();
@@ -100,6 +101,9 @@ internal sealed class Http2Connection : IHttpConnection
     public bool IsReusable => !_goingAway && !_retired && Volatile.Read(ref _closed) == 0 && _nextStreamId < int.MaxValue - 2;
 
     public bool IsClosed => Volatile.Read(ref _closed) != 0;
+
+    /// <summary>The server sent SETTINGS_ENABLE_CONNECT_PROTOCOL = 1.</summary>
+    public bool SupportsExtendedConnect => _supportsExtendedConnect;
 
     /// <summary>How long the connection has had no open stream, or null while it is in use.</summary>
     public TimeSpan? IdleTime
@@ -196,6 +200,47 @@ internal sealed class Http2Connection : IHttpConnection
         }
     }
 
+    /// <summary>Sends an extended CONNECT request (RFC 8441) and waits for its response. The stream carries what follows in both directions;
+    /// disposing it resets the HTTP/2 stream.</summary>
+    /// <param name="uri">With the https scheme, also for wss.</param>
+    /// <param name="fields">After the pseudo-headers, in this order.</param>
+    /// <exception cref="StaleConnectionException">The server didn't process the request, or wants it over HTTP/1.1.</exception>
+    public async Task<(List<KeyValuePair<string, string>> ResponseHeaders, Stream Tunnel)> ConnectTunnelAsync(
+        Uri uri, string protocol, IEnumerable<KeyValuePair<string, string>> fields, Http2HeadersPriority? priority, CancellationToken cancellationToken)
+    {
+        var headers = PseudoHeaders("CONNECT", HttpUris.Authority(uri), uri);
+        headers.Add(new(":protocol", protocol));
+        AddFields(headers, fields);
+        HeaderValidation.Validate(headers.Where(static header => !header.Key.StartsWith(':')));
+
+        await AcquireStreamSlotAsync(cancellationToken).ConfigureAwait(false);
+        var stream = new Http2Stream(this, new HttpRequestMessage(HttpMethod.Connect, uri));
+        try
+        {
+            await using (cancellationToken.Register(static state => Cancel((Http2Stream)state!), stream).ConfigureAwait(false))
+            {
+                await WriteHeadersAsync(stream, headers, endStream: false, priority, cancellationToken).ConfigureAwait(false);
+                return (await stream.ResponseHeaders.WaitAsync(cancellationToken).ConfigureAwait(false), new Http2TunnelStream(stream));
+            }
+        }
+        catch (Exception exception)
+        {
+            Reset(stream, Http2ErrorCode.Cancel);
+            ReleaseIfNeverOpened(stream);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw exception as OperationCanceledException ?? new OperationCanceledException("The request was canceled.", exception, cancellationToken);
+            }
+
+            if (exception is Http2RetryableException or HttpProtocolException { ErrorCode: (long)Http2ErrorCode.Http11Required })
+            {
+                throw new StaleConnectionException(exception);
+            }
+
+            throw;
+        }
+    }
+
     /// <summary>Closes the socket without GOAWAY, as OkHttp's pool does when it evicts a connection.</summary>
     public void Dispose() => Close(new ObjectDisposedException(nameof(Http2Connection)));
 
@@ -231,6 +276,17 @@ internal sealed class Http2Connection : IHttpConnection
         }
     }
 
+    /// <summary>Like <see cref="Reset"/>, but our side of a tunnel is still open when the server has ended its own.</summary>
+    internal void CloseTunnel(Http2Stream stream)
+    {
+        var halfClosed = stream is { RemoteEnded: true, Error: null };
+        Reset(stream, Http2ErrorCode.Cancel);
+        if (halfClosed)
+        {
+            SendControl(Http2Frame.RstStream(stream.Id, Http2ErrorCode.Cancel));
+        }
+    }
+
     internal async Task SendDataAsync(Http2Stream stream, ReadOnlyMemory<byte> data, bool endStream, CancellationToken cancellationToken)
     {
         if (data.IsEmpty && !endStream)
@@ -252,22 +308,33 @@ internal sealed class Http2Connection : IHttpConnection
 
     private List<KeyValuePair<string, string>> RequestHeaders(HttpRequestMessage request, RequestHeaderPlan plan)
     {
-        var uri = request.RequestUri!;
+        var headers = PseudoHeaders(request.Method.Method, RequestHeaderBuilder.Authority(request), request.RequestUri!);
+        AddFields(headers, plan.Headers);
+        return headers;
+    }
+
+    private List<KeyValuePair<string, string>> PseudoHeaders(string method, string authority, Uri uri)
+    {
         var headers = new List<KeyValuePair<string, string>>();
         foreach (var pseudo in Profile.Http2.PseudoHeaderOrder.Concat(AllPseudoHeaders).Distinct())
         {
             headers.Add(pseudo switch
             {
-                PseudoHeader.Method => new(":method", request.Method.Method),
-                PseudoHeader.Authority => new(":authority", RequestHeaderBuilder.Authority(request)),
+                PseudoHeader.Method => new(":method", method),
+                PseudoHeader.Authority => new(":authority", authority),
                 PseudoHeader.Scheme => new(":scheme", uri.Scheme),
                 PseudoHeader.Path => new(":path", uri.PathAndQuery),
                 _ => throw new InvalidOperationException($"Unknown pseudo-header {pseudo}."),
             });
         }
 
+        return headers;
+    }
+
+    private void AddFields(List<KeyValuePair<string, string>> headers, IEnumerable<KeyValuePair<string, string>> fields)
+    {
         var splitCookies = Profile.Http2.Hpack?.SplitCookies == true;
-        foreach (var (name, value) in plan.Headers)
+        foreach (var (name, value) in fields)
         {
             var isTeTrailers = string.Equals(name, "TE", StringComparison.OrdinalIgnoreCase) && value == "trailers";
             if (splitCookies && string.Equals(name, "Cookie", StringComparison.OrdinalIgnoreCase))
@@ -279,8 +346,6 @@ internal sealed class Http2Connection : IHttpConnection
                 headers.Add(new(name.ToLowerInvariant(), value));
             }
         }
-
-        return headers;
     }
 
     /// <summary>Chrome's crumbs (quiche <c>CookieToCrumbs</c>): the value trimmed of spaces and tabs, split on ';', each split dropping one
@@ -783,6 +848,9 @@ internal sealed class Http2Connection : IHttpConnection
                     }
 
                     Volatile.Write(ref _peerMaxFrameSize, (int)value);
+                    break;
+                case Http2SettingId.EnableConnectProtocol:
+                    _supportsExtendedConnect |= value == 1;
                     break;
             }
         }

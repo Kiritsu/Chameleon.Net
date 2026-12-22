@@ -51,9 +51,11 @@ A request goes through four layers. Each one is driven by the profile:
 3. **HTTP**: HTTP/1.1 and HTTP/2 (with HPACK) are implemented here, not taken from .NET, so the profile controls the
    HTTP/2 preface, stream priorities, pseudo-header order, first stream id, header order, casing and defaults per
    request kind. Connection pooling, redirects, cookies and decompression follow the emulated client (OkHttp's
-   pool semantics for the OkHttp profile).
+   pool semantics for the OkHttp profile). Parallel requests to a new host wait for one connection and share it when it
+   turns out to be HTTP/2, except for clients known to race (OkHttp, Go).
 4. **WebSocket**: the upgrade request is written in the profile's header order over the same TLS layer (ALPN
-   `http/1.1`). The connection is then handed to .NET's own `WebSocket` for framing.
+   `http/1.1`), or sent on an open HTTP/2 connection, as browsers do (RFC 8441, see [below](#websockets)). The
+   connection is then handed to .NET's own `WebSocket` for framing.
 
 A **profile** (`ClientProfile`) is plain data: a `TlsProfile`, an `Http2Profile`, a `HeaderProfile` and a
 `WebSocketProfile`. The built-in ones were captured from the real clients. Their tests replay those captures offline
@@ -125,8 +127,16 @@ var connector = new ChameleonWebSocketConnector();
 using var socket = await connector.ConnectAsync(new Uri("wss://example.com/ws"), BuiltInProfiles.OkHttp4Android13);
 ```
 
-`ChameleonWebSocketOptions` adds headers, sub-protocols and a keep-alive interval. A non-101 answer throws
-`WebSocketUpgradeRejectedException` with the status code.
+`ChameleonWebSocketOptions` adds headers, sub-protocols, cookies and a keep-alive interval. When the server refuses, the
+`WebSocketException`'s inner `WebSocketUpgradeRejectedException` has the status code.
+
+A connector made from a handler works as one client with it: same proxy, cookies and TLS sessions. With a browser profile, its
+WebSockets then use the handler's open HTTP/2 connection to the host when the server allows it (RFC 8441):
+
+```csharp
+var handler = new ChameleonHttpMessageHandler(BuiltInProfiles.ChromeWindows);
+var connector = new ChameleonWebSocketConnector(handler);
+```
 
 ### Options
 
@@ -161,6 +171,8 @@ var connector = new ChameleonWebSocketConnector(options);
   - SOCKS URIs without a port use 1080.
   - It can change from one request to the next, see [below](#a-proxy-per-request).
 - **`Cookies`**: a `CookieContainer`, sent at the profile's position and filled from `Set-Cookie`.
+- **`MaxConnectionsPerServer`**: HTTP/1.1 connections in use at once per host and proxy. Unlimited by default; browsers use 6, but
+  then every response has to be read to the end or disposed, or later requests wait.
 - **`TlsSessionResumption`** (on by default) and **`TlsSessionCache`**: give the handler and the WebSocket connector
   the same cache and the WebSocket connection resumes the TLS session of earlier requests, as one OkHttpClient does.
 - **`CertificateValidator`**: defaults to the OS trust store, and requires a certificate meant for server authentication.
@@ -192,6 +204,22 @@ var options = new ChameleonOptions
   certificate. If it then says it has no ECH, the client connects without it, as the RFC asks.
 - Host addresses still come from the OS, which usually asks for them in clear: set `DnsResolver` as well to hide the name there.
 
+### An identity per request
+
+One client can send each request as someone else, with its own profile, cookies and proxy:
+
+```csharp
+using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.example.com/");
+request.Options.Set(ChameleonRequestOptions.Profile, BuiltInProfiles.FirefoxWindows);
+request.Options.Set(ChameleonRequestOptions.Cookies, session.Cookies);
+request.Options.Set(ChameleonRequestOptions.Proxy, session.Proxy);
+```
+
+- Each replaces the one in the options, and redirects keep them.
+- A request that names a profile only uses connections and TLS sessions opened for that profile.
+- Cookies alone don't separate connections: two sessions with the same profile and proxy share theirs. Give each a copy of the
+  profile with another name to keep them apart: `profile with { Identity = profile.Identity with { Name = "session-42" } }`.
+
 ### A proxy per request
 
 One client can send each request, or WebSocket, through its own proxy instead of the one in the options:
@@ -207,8 +235,8 @@ using var socket = await connector.ConnectAsync(uri, profile, new ChameleonWebSo
 - `new WebProxy()`, without an address, goes direct. Redirects stay on the request's proxy.
 - `ChameleonOptions.Proxy` is asked once per request, so an `IWebProxy` that rotates works too.
 - Connections and TLS sessions are reused only through the same proxy with the same credentials: a connection or a
-  resumed session never ties two exit addresses together. Cookies do, if both use the same `CookieContainer`, and the
-  profile is still chosen per connection by `ProfileSelector`.
+  resumed session never ties two exit addresses together. Cookies do, if both use the same `CookieContainer`. Without a
+  profile of its own, a request still gets the one `ProfileSelector` chose for the connection.
 - The pool keeps five idle connections in total, as OkHttp does, not five per proxy.
 
 ### IHttpClientFactory and dependency injection
@@ -330,7 +358,6 @@ changing the machine. `./eng/profile-capture/CaptureTool.ps1 -Tool curl` does th
 
 - HTTP/3 and QUIC are not implemented.
 - Delegated credentials (offered by the Firefox profile) are not supported if a server uses them.
-- WebSockets always go over HTTP/1.1 (no RFC 8441).
 - TCP/IP-level fingerprints (window size, options) come from the OS, except the TTL (see `TcpFingerprintApplicator`). Behind a
   proxy, the target sees the proxy's.
 

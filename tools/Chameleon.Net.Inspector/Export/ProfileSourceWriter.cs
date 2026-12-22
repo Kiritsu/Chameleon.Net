@@ -158,6 +158,11 @@ internal static class ProfileSourceWriter
             source.AppendLine(",").Append(CultureInfo.InvariantCulture, $"            FlowControl: Http2FlowControl.{flowControl}");
         }
 
+        if (http2.ParallelConnects)
+        {
+            source.AppendLine(",").Append("            ParallelConnects: true");
+        }
+
         source.AppendLine("),");
     }
 
@@ -218,7 +223,16 @@ internal static class ProfileSourceWriter
         source.AppendLine("        WebSocket: new WebSocketProfile(");
         List(source, "            HandshakeHeaderOrder: ", webSocket.HandshakeHeaderOrder.Select(Literal), ",");
         source.AppendLine(CultureInfo.InvariantCulture, $"            PerMessageDeflateOffer: {(webSocket.PerMessageDeflateOffer is null ? "null" : Literal(webSocket.PerMessageDeflateOffer))},")
-            .AppendLine(CultureInfo.InvariantCulture, $"            Alpn: {(webSocket.Alpn is null ? "null" : $"[{string.Join(", ", webSocket.Alpn.Select(Literal))}]")}));");
+            .Append(CultureInfo.InvariantCulture, $"            Alpn: {(webSocket.Alpn is null ? "null" : $"[{string.Join(", ", webSocket.Alpn.Select(Literal))}]")}");
+        if (webSocket.Http2 is { } http2)
+        {
+            source.AppendLine(",").Append("            Http2: ").Append(
+                http2 == WebSocketHttp2Profile.Chromium ? "WebSocketHttp2Profile.Chromium"
+                : http2 == WebSocketHttp2Profile.Firefox ? "WebSocketHttp2Profile.Firefox"
+                : $"new WebSocketHttp2Profile([{string.Join(", ", http2.HeaderOrder.Select(Literal))}], {Priority(http2.HeadersPriority)})");
+        }
+
+        source.AppendLine("));");
     }
 
     private static string Extension(TlsExtension extension) => extension switch

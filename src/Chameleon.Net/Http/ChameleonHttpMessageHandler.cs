@@ -23,6 +23,12 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
     private readonly ProxyRouting _routing;
 
     internal ConnectionPool Pool => _pool;
+
+    /// <summary>What a WebSocket connector made from this handler shares with it, besides the pool.</summary>
+    internal (ITlsConnectionFactory Tls, ProxyRouting Routing, TimeSpan ConnectTimeout, CookieContainer? Cookies, ILogger Logger) Shared { get; }
+
+    /// <summary>When every connection gets the same profile: asking for that one is asking for nothing in particular.</summary>
+    private readonly ClientProfile? _fixedProfile;
     private readonly bool _allowAutoRedirect;
     private readonly int _maxAutomaticRedirections;
     private readonly CookieContainer? _cookies;
@@ -53,6 +59,8 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
             throw new ArgumentOutOfRangeException(nameof(options), options.MaxAutomaticRedirections, "MaxAutomaticRedirections must be positive.");
         }
 
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxConnectionsPerServer);
+
         var random = new SecureRandom();
         var tls = new BouncyCastleTlsConnectionFactory(
             new ProfileTlsClientFactory(),
@@ -68,10 +76,12 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
 
         _logger = options.LoggerFactory?.CreateLogger(Log.Category) ?? NullLogger.Instance;
         _routing = new ProxyRouting(new TcpTransport(options.DnsResolver, options.LocalAddress), options.Proxy, tls, options.TcpFingerprintApplicator);
-        _pool = new ConnectionPool(profileSelector, tls, _routing, options.ConnectTimeout, _logger);
+        _pool = new ConnectionPool(profileSelector, tls, _routing, options.ConnectTimeout, _logger, options.MaxConnectionsPerServer);
+        _fixedProfile = (profileSelector as FixedProfileSelector)?.Profile;
         _allowAutoRedirect = options.AllowAutoRedirect;
         _maxAutomaticRedirections = options.MaxAutomaticRedirections;
         _cookies = options.Cookies;
+        Shared = (tls, _routing, options.ConnectTimeout, _cookies, _logger);
     }
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -126,8 +136,10 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
 
         var origin = OriginOf(uri);
         // Once per request and not per attempt: a replay goes through the same proxy. A redirect is a new target, so it asks again.
-        var route = new Route(origin, _routing.Resolve(uri, request.Options.TryGetValue(ChameleonRequestOptions.Proxy, out var requestProxy) ? requestProxy : null));
-        var cookieHeader = _cookies is not null && !request.Headers.Contains("Cookie") ? _cookies.GetCookieHeader(uri) : null;
+        var profile = request.Options.TryGetValue(ChameleonRequestOptions.Profile, out var requestProfile) && requestProfile != _fixedProfile ? requestProfile : null;
+        var route = new Route(origin, _routing.Resolve(uri, request.Options.TryGetValue(ChameleonRequestOptions.Proxy, out var requestProxy) ? requestProxy : null), profile);
+        var cookies = request.Options.TryGetValue(ChameleonRequestOptions.Cookies, out var requestCookies) && requestCookies is not null ? requestCookies : _cookies;
+        var cookieHeader = cookies is not null && !request.Headers.Contains("Cookie") ? cookies.GetCookieHeader(uri) : null;
         var http2PriorKnowledge = uri.Scheme == "http" && request.Version.Major >= 2 && request.VersionPolicy == HttpVersionPolicy.RequestVersionExact;
 
         HttpResponseMessage response;
@@ -160,13 +172,13 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
             }
         }
 
-        StoreCookies(uri, response);
+        StoreCookies(cookies, uri, response);
         return response;
     }
 
-    private void StoreCookies(Uri uri, HttpResponseMessage response)
+    private static void StoreCookies(CookieContainer? cookies, Uri uri, HttpResponseMessage response)
     {
-        if (_cookies is null || !response.Headers.TryGetValues("Set-Cookie", out var values))
+        if (cookies is null || !response.Headers.TryGetValues("Set-Cookie", out var values))
         {
             return;
         }
@@ -175,7 +187,7 @@ public sealed class ChameleonHttpMessageHandler : HttpMessageHandler
         {
             try
             {
-                _cookies.SetCookies(uri, value);
+                cookies.SetCookies(uri, value);
             }
             catch (CookieException)
             {

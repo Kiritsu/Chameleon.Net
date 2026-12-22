@@ -134,5 +134,6 @@ public static partial class BuiltInProfiles
             "Accept-Language", "Cookie", "Sec-WebSocket-Key", "Sec-WebSocket-Extensions",
         ],
         PerMessageDeflateOffer: "permessage-deflate; client_max_window_bits",
-        Alpn: ["http/1.1"]);
+        Alpn: ["http/1.1"],
+        Http2: WebSocketHttp2Profile.Chromium);
 }

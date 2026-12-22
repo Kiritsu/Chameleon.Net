@@ -50,6 +50,9 @@ internal static class Http2SettingId
     public const ushort MaxConcurrentStreams = 3;
     public const ushort InitialWindowSize = 4;
     public const ushort MaxFrameSize = 5;
+
+    /// <summary>RFC 8441: the server takes extended CONNECT requests, which open WebSockets.</summary>
+    public const ushort EnableConnectProtocol = 8;
 }
 
 internal readonly record struct Http2FrameHeader(int Length, Http2FrameType Type, byte Flags, int StreamId)

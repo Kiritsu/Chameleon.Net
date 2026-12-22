@@ -221,7 +221,7 @@ public sealed class ClientCertificateTests : IDisposable
                 SessionCache = cache,
                 ClientCertificates = ClientCertificateSource.From(options),
             };
-            var hello = await ClientHelloCapture.CaptureAsync(factory, BuiltInProfiles.OkHttp4Android13.Tls, "127.0.0.1", server.Url("/").Port);
+            var hello = await ClientHelloCapture.CaptureAsync(factory, BuiltInProfiles.OkHttp4Android13.SessionTls(), "127.0.0.1", server.Url("/").Port);
             return ClientHelloParser.Parse(hello).ExtensionTypes.Contains(preSharedKey);
         }
     }

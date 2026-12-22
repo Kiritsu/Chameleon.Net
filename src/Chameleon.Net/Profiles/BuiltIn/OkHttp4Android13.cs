@@ -36,7 +36,8 @@ public static partial class BuiltInProfiles
                 new Http2WindowUpdateFrame(16711681),
             ],
             PseudoHeaderOrder: [PseudoHeader.Method, PseudoHeader.Path, PseudoHeader.Authority, PseudoHeader.Scheme],
-            HeadersPriority: null),
+            HeadersPriority: null,
+            ParallelConnects: true),
         Headers: new HeaderProfile(
             HeaderOrder: ["Content-Type", "Content-Length", "Transfer-Encoding", "Host", "Connection", "Accept-Encoding", "Cookie", "User-Agent"],
             Overrides: ReadOnlyDictionary<RequestKind, IReadOnlyList<string>>.Empty,

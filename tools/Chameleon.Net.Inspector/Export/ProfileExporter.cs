@@ -62,8 +62,10 @@ internal static class ProfileExporter
         var tls = ExportTls(main, tlsConnections, notes);
         var (http2, akamai) = ExportHttp2(client.Observations, requests, notes);
         var headers = ExportHeaders(requests, spellings, userAgent, notes);
-        var webSocket = ExportWebSocket(requests, tls, notes);
+        var webSocket = ExportWebSocket(requests, tls, userAgent, notes);
         var identity = Identity(userAgent, settings);
+        // Not observed (requests come one at a time): known from their sources.
+        http2 = http2 with { ParallelConnects = userAgent?.Family == ClientFamily.OkHttp || identity.ClientFamily == "Go" };
         return new ExportedProfile(
             new ClientProfile(identity, tls, http2, headers, webSocket),
             PascalCase($"{identity.ClientFamily}_{identity.Version}") + identity.Platform,
@@ -439,7 +441,7 @@ internal static class ProfileExporter
             http2Only.Count == 0 ? null : [.. http2Only.Distinct(StringComparer.OrdinalIgnoreCase)]);
     }
 
-    private static WebSocketProfile ExportWebSocket(List<Seen> requests, TlsProfile tls, List<string> notes)
+    private static WebSocketProfile ExportWebSocket(List<Seen> requests, TlsProfile tls, UserAgentReport? userAgent, List<string> notes)
     {
         var handshake = requests.FirstOrDefault(static r => r.Kind == RequestKind.WebSocket);
         var offered = tls.Extensions.OfType<AlpnExtension>().FirstOrDefault()?.Protocols ?? [];
@@ -457,7 +459,14 @@ internal static class ProfileExporter
         return new WebSocketProfile(
             Names(handshake.Request),
             handshake.Request.Header("sec-websocket-extensions"),
-            alpn is not null && !alpn.SequenceEqual(offered) ? alpn : null);
+            alpn is not null && !alpn.SequenceEqual(offered) ? alpn : null,
+            // Not observed (the inspector doesn't announce extended CONNECT): known from their sources.
+            userAgent?.Family switch
+            {
+                ClientFamily.Chromium => WebSocketHttp2Profile.Chromium,
+                ClientFamily.Firefox => WebSocketHttp2Profile.Firefox,
+                _ => null,
+            });
     }
 
     /// <summary>The headers a client adds by itself for one kind of request, from the first request of that kind (HTTP/2 first),

@@ -47,7 +47,8 @@ public static partial class BuiltInProfiles
             HeadersPriority: null,
             FirstStreamId: 1,
             Hpack: new HpackProfile(SplitCookies: true, Indexing: HpackIndexing.Go),
-            FlowControl: Http2FlowControl.Go),
+            FlowControl: Http2FlowControl.Go,
+            ParallelConnects: true),
         Headers: new HeaderProfile(
             HeaderOrder: ["Content-Type", "Cookie", "*", "Content-Length", "Accept-Encoding", "User-Agent"],
             Overrides: new Dictionary<RequestKind, IReadOnlyList<string>>(),

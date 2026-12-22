@@ -6,13 +6,13 @@ namespace Chameleon.Net;
 /// <summary>Every connection uses the same profile.</summary>
 public sealed class FixedProfileSelector : IProfileSelector
 {
-    private readonly ClientProfile _profile;
-
     public FixedProfileSelector(ClientProfile profile)
     {
         ArgumentNullException.ThrowIfNull(profile);
-        _profile = profile;
+        Profile = profile;
     }
 
-    public ClientProfile SelectForConnection(Origin origin) => _profile;
+    internal ClientProfile Profile { get; }
+
+    public ClientProfile SelectForConnection(Origin origin) => Profile;
 }

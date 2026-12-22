@@ -120,5 +120,6 @@ public static partial class BuiltInProfiles
                 "Sec-Fetch-Site", "Pragma", "Cache-Control", "Upgrade",
             ],
             PerMessageDeflateOffer: "permessage-deflate",
-            Alpn: ["http/1.1"]));
+            Alpn: ["http/1.1"],
+            Http2: WebSocketHttp2Profile.Firefox));
 }

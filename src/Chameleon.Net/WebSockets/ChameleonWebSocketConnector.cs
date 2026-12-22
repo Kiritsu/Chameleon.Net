@@ -1,10 +1,12 @@
 using System.Collections.Frozen;
+using System.Globalization;
 using System.Net;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
 using Chameleon.Net.Http;
 using Chameleon.Net.Http.Http1;
+using Chameleon.Net.Http.Http2;
 using Chameleon.Net.Profiles;
 using Chameleon.Net.Tls;
 using Chameleon.Net.Transport;
@@ -24,6 +26,7 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
     private readonly ProxyRouting _routing;
     private readonly TimeSpan _connectTimeout;
     private readonly CookieContainer? _cookies;
+    private readonly ConnectionPool? _pool;
     private readonly ILogger _logger = NullLogger.Instance;
 
     /// <summary>Direct TCP, profile-driven TLS, OS trust store validation.</summary>
@@ -55,6 +58,18 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
         _logger = options.LoggerFactory?.CreateLogger(Log.Category) ?? NullLogger.Instance;
     }
 
+    /// <summary>Works as one client with the handler: same proxy, certificate validation, cookies, connect timeout and TLS sessions, and
+    /// WebSockets can use the HTTP/2 connections it has open. That happens (RFC 8441) when the profile's client does it
+    /// (<see cref="WebSocketProfile.Http2"/>), the connection was opened with the same profile through the same proxy, and its server
+    /// announced support; otherwise the WebSocket gets an HTTP/1.1 connection of its own. Disposing the handler closes the WebSockets on its
+    /// connections.</summary>
+    public ChameleonWebSocketConnector(ChameleonHttpMessageHandler handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        (_tlsConnectionFactory, _routing, _connectTimeout, _cookies, _logger) = handler.Shared;
+        _pool = handler.Pool;
+    }
+
     public ChameleonWebSocketConnector(ITlsConnectionFactory tlsConnectionFactory, ITransport transport)
     {
         ArgumentNullException.ThrowIfNull(tlsConnectionFactory);
@@ -76,12 +91,20 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
 
         options ??= new ChameleonWebSocketOptions();
         var httpUri = HttpEquivalent(uri);
-        var cookieHeader = _cookies is not null && !options.Headers.Any(static h => string.Equals(h.Key, "Cookie", StringComparison.OrdinalIgnoreCase))
-            ? _cookies.GetCookieHeader(httpUri)
+        var cookies = options.Cookies ?? _cookies;
+        var cookieHeader = cookies is not null && !options.Headers.Any(static h => string.Equals(h.Key, "Cookie", StringComparison.OrdinalIgnoreCase))
+            ? cookies.GetCookieHeader(httpUri)
             : null;
+        var proxy = _routing.Resolve(httpUri, options.Proxy);
+        if (HttpUris.IsSecure(uri.Scheme) && profile.WebSocket.Http2 is { } http2
+            && _pool?.FindForWebSocket(new Origin(httpUri.Scheme, HttpUris.ConnectHost(httpUri), HttpUris.Port(httpUri)), proxy, profile) is { } shared
+            && await ConnectOverHttp2Async(shared, http2, uri, httpUri, profile, options, cookies, cookieHeader, cancellationToken).ConfigureAwait(false) is { } multiplexed)
+        {
+            return multiplexed;
+        }
+
         var key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16));
         // ws:// behind an HTTP proxy goes to the proxy in absolute form, as OkHttp sends any plain-http request.
-        var proxy = _routing.Resolve(httpUri, options.Proxy);
         var forwardProxy = HttpUris.IsSecure(uri.Scheme) ? null : _routing.ForwardProxyFor(proxy, profile);
         var requestHead = BuildRequestHead(uri, profile, options, key, cookieHeader, forwardProxy is null ? null : httpUri, forwardProxy?.Authorization);
 
@@ -98,21 +121,12 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
                 response = await stream.ReadResponseHeadAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            StoreCookies(httpUri, response);
-            if (response.StatusCode != (int)HttpStatusCode.SwitchingProtocols)
-            {
-                Log.WebSocketRejected(_logger, uri, response.StatusCode);
-            }
-
-            var (subProtocol, deflate) = ValidateUpgrade(response, key, profile, options);
+            StoreCookies(cookies, httpUri, response);
+            EnsureAccepted(uri, response, HttpStatusCode.SwitchingProtocols);
+            ValidateUpgrade(response, key);
+            var webSocket = CreateWebSocket(stream, response, profile, options);
             Log.WebSocketUpgraded(_logger, uri, profile.Identity.Name, resumed);
-            return WebSocket.CreateFromStream(stream, new WebSocketCreationOptions
-            {
-                IsServer = false,
-                SubProtocol = subProtocol,
-                KeepAliveInterval = options.KeepAliveInterval,
-                DangerousDeflateOptions = deflate,
-            });
+            return webSocket;
         }
         catch (Exception exception)
         {
@@ -131,12 +145,55 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
         }
     }
 
+    /// <summary>Opens the WebSocket on a stream of an HTTP/2 connection (RFC 8441).</summary>
+    /// <returns>Null when the connection went away or the server wants HTTP/1.1: the WebSocket needs a connection of its own then.</returns>
+    private async Task<WebSocket?> ConnectOverHttp2Async(
+        Http2Connection connection, WebSocketHttp2Profile http2, Uri uri, Uri httpUri, ClientProfile profile, ChameleonWebSocketOptions options,
+        CookieContainer? cookies, string? cookieHeader, CancellationToken cancellationToken)
+    {
+        var (caller, client) = HandshakeHeaders(profile, options, [new("Sec-WebSocket-Version", "13")], cookieHeader, http2: true);
+        var headers = HeaderOrdering.Order(caller, client, http2.HeaderOrder, HeaderCasing.LowerCase, profile.Headers.OrderMode);
+
+        Http1ResponseHead response;
+        Stream stream;
+        try
+        {
+            (var responseHeaders, stream) = await connection.ConnectTunnelAsync(httpUri, "websocket", headers, http2.HeadersPriority, cancellationToken).ConfigureAwait(false);
+            // The checks are the same as for an HTTP/1.1 response.
+            var status = int.Parse(responseHeaders.Find(static header => header.Key == ":status").Value, NumberStyles.None, CultureInfo.InvariantCulture);
+            response = new Http1ResponseHead(HttpVersion.Version20, status, string.Empty, [.. responseHeaders.Where(static header => !header.Key.StartsWith(':'))]);
+        }
+        catch (StaleConnectionException exception)
+        {
+            Log.WebSocketNeedsConnection(_logger, uri, exception.InnerException!.Message);
+            return null;
+        }
+        catch (IOException exception)
+        {
+            throw new WebSocketException(WebSocketError.Faulted, $"The WebSocket handshake with {httpUri.IdnHost} over HTTP/2 failed.", exception);
+        }
+
+        try
+        {
+            StoreCookies(cookies, httpUri, response);
+            EnsureAccepted(uri, response, HttpStatusCode.OK);
+            var webSocket = CreateWebSocket(stream, response, profile, options);
+            Log.WebSocketMultiplexed(_logger, uri, profile.Identity.Name);
+            return webSocket;
+        }
+        catch
+        {
+            await stream.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
     /// <summary>Cookie scoping and proxy selection use the http(s) form of the URI, as ClientWebSocket does.</summary>
     private static Uri HttpEquivalent(Uri uri) => new UriBuilder(uri) { Scheme = uri.Scheme == "wss" ? "https" : "http", Port = HttpUris.Port(uri) }.Uri;
 
-    private void StoreCookies(Uri httpUri, Http1ResponseHead response)
+    private static void StoreCookies(CookieContainer? cookies, Uri httpUri, Http1ResponseHead response)
     {
-        if (_cookies is null)
+        if (cookies is null)
         {
             return;
         }
@@ -145,7 +202,7 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
         {
             try
             {
-                _cookies.SetCookies(httpUri, value);
+                cookies.SetCookies(httpUri, value);
             }
             catch (CookieException)
             {
@@ -156,6 +213,33 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
 
     private static byte[] BuildRequestHead(
         Uri uri, ClientProfile profile, ChameleonWebSocketOptions options, string key, string? cookieHeader, Uri? absoluteTarget, string? proxyAuthorization)
+    {
+        var (caller, client) = HandshakeHeaders(
+            profile,
+            options,
+            [
+                new("Upgrade", "websocket"),
+                new("Connection", "Upgrade"),
+                new("Sec-WebSocket-Key", key),
+                new("Sec-WebSocket-Version", "13"),
+                new("Host", HttpUris.Authority(uri)),
+            ],
+            cookieHeader,
+            http2: false);
+        var headers = profile.Headers.Over(http2: false);
+        var ordered = HeaderOrdering.Order(caller, client, profile.WebSocket.HandshakeHeaderOrder, headers.Http1Casing, headers.OrderMode);
+        if (proxyAuthorization is not null)
+        {
+            ordered = [.. ordered, new("Proxy-Authorization", proxyAuthorization)];
+        }
+
+        return Http1RequestHead.Encode("GET", absoluteTarget?.GetComponents(UriComponents.HttpRequestUrl, UriFormat.UriEscaped) ?? uri.PathAndQuery, ordered);
+    }
+
+    /// <summary>The caller's headers and those the client adds, not yet in the profile's order.</summary>
+    /// <param name="protocolHeaders">What the handshake needs over this HTTP version.</param>
+    private static (List<KeyValuePair<string, string>> Caller, List<KeyValuePair<string, string>> Client) HandshakeHeaders(
+        ClientProfile profile, ChameleonWebSocketOptions options, List<KeyValuePair<string, string>> protocolHeaders, string? cookieHeader, bool http2)
     {
         var caller = new List<KeyValuePair<string, string>>();
         foreach (var header in options.Headers)
@@ -174,26 +258,18 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
             caller.Add(new("Sec-WebSocket-Protocol", string.Join(", ", options.SubProtocols)));
         }
 
-        var client = new List<KeyValuePair<string, string>>
-        {
-            new("Upgrade", "websocket"),
-            new("Connection", "Upgrade"),
-            new("Sec-WebSocket-Key", key),
-            new("Sec-WebSocket-Version", "13"),
-        };
+        var client = protocolHeaders;
         if (profile.WebSocket.PerMessageDeflateOffer is { } offer)
         {
             client.Add(new("Sec-WebSocket-Extensions", offer));
         }
 
-        client.Add(new("Host", HttpUris.Authority(uri)));
         if (!string.IsNullOrEmpty(cookieHeader))
         {
             client.Add(new("Cookie", cookieHeader));
         }
 
-        var headers = profile.Headers.Over(http2: false);
-        foreach (var (name, value) in headers.DefaultsFor(RequestKind.WebSocket, http2: false))
+        foreach (var (name, value) in profile.Headers.DefaultsFor(RequestKind.WebSocket, http2))
         {
             if (!caller.Concat(client).Any(header => string.Equals(header.Key, name, StringComparison.OrdinalIgnoreCase)))
             {
@@ -201,13 +277,7 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
             }
         }
 
-        var ordered = HeaderOrdering.Order(caller, client, profile.WebSocket.HandshakeHeaderOrder, headers.Http1Casing, headers.OrderMode);
-        if (proxyAuthorization is not null)
-        {
-            ordered = [.. ordered, new("Proxy-Authorization", proxyAuthorization)];
-        }
-
-        return Http1RequestHead.Encode("GET", absoluteTarget?.GetComponents(UriComponents.HttpRequestUrl, UriFormat.UriEscaped) ?? uri.PathAndQuery, ordered);
+        return (caller, client);
     }
 
     private async Task<(Stream Stream, bool Resumed)> OpenStreamAsync(Uri uri, ProxyServer? proxy, ClientProfile profile, ForwardProxy? forwardProxy, CancellationToken cancellationToken)
@@ -229,7 +299,7 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
                 return (plain, false);
             }
 
-            var tls = profile.WebSocket.Alpn is { } alpn ? profile.Tls.WithAlpn(alpn) : profile.Tls;
+            var tls = profile.WebSocket.Alpn is { } alpn ? profile.SessionTls().WithAlpn(alpn) : profile.SessionTls();
             connection = await _tlsConnectionFactory.ConnectAsync(transport, host, port, tls, timeout.Token).ConfigureAwait(false);
         }
         catch (Exception exception) when (cancellationToken.IsCancellationRequested && exception is not OperationCanceledException)
@@ -253,16 +323,20 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
         return (connection.Stream, connection.SessionResumed);
     }
 
-    private static (string? SubProtocol, WebSocketDeflateOptions? Deflate) ValidateUpgrade(
-        Http1ResponseHead response, string key, ClientProfile profile, ChameleonWebSocketOptions options)
+    /// <param name="accepted">101 over HTTP/1.1, 200 over HTTP/2.</param>
+    private void EnsureAccepted(Uri uri, Http1ResponseHead response, HttpStatusCode accepted)
     {
-        if (response.StatusCode != (int)HttpStatusCode.SwitchingProtocols)
+        if (response.StatusCode != (int)accepted)
         {
+            Log.WebSocketRejected(_logger, uri, response.StatusCode);
             throw new WebSocketException(WebSocketError.NotAWebSocket,
                 $"The server answered the WebSocket upgrade with HTTP {response.StatusCode}.",
                 new WebSocketUpgradeRejectedException((HttpStatusCode)response.StatusCode, response.Headers));
         }
+    }
 
+    private static void ValidateUpgrade(Http1ResponseHead response, string key)
+    {
         if (!response.HasToken("Upgrade", "websocket") || !response.HasToken("Connection", "Upgrade"))
         {
             throw new WebSocketException(WebSocketError.HeaderError, "The 101 response lacks 'Upgrade: websocket' or 'Connection: Upgrade'.");
@@ -275,7 +349,10 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
         {
             throw new WebSocketException(WebSocketError.HeaderError, "Sec-WebSocket-Accept does not match the key that was sent.");
         }
+    }
 
+    private static WebSocket CreateWebSocket(Stream stream, Http1ResponseHead response, ClientProfile profile, ChameleonWebSocketOptions options)
+    {
         var subProtocol = response.GetValue("Sec-WebSocket-Protocol");
         if (subProtocol is not null && !options.SubProtocols.Contains(subProtocol, StringComparer.OrdinalIgnoreCase))
         {
@@ -283,6 +360,12 @@ public sealed class ChameleonWebSocketConnector : IWebSocketConnector
         }
 
         var deflate = PerMessageDeflate.Negotiate(response.GetValues("Sec-WebSocket-Extensions"), profile.WebSocket.PerMessageDeflateOffer is not null);
-        return (subProtocol, deflate);
+        return WebSocket.CreateFromStream(stream, new WebSocketCreationOptions
+        {
+            IsServer = false,
+            SubProtocol = subProtocol,
+            KeepAliveInterval = options.KeepAliveInterval,
+            DangerousDeflateOptions = deflate,
+        });
     }
 }

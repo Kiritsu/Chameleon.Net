@@ -7,6 +7,9 @@ namespace Chameleon.Net.Profiles;
 /// Preface PRIORITY frames push it further: requests never reuse a stream they name.</param>
 /// <param name="Hpack">How header blocks are encoded. Null: OkHttp's way.</param>
 /// <param name="FlowControl">When received data is acknowledged with WINDOW_UPDATE. Null: OkHttp's way.</param>
+/// <param name="ParallelConnects">What simultaneous requests to a new origin do. False: they wait for one connect and share it if it
+/// negotiates HTTP/2. True: each one connects, and the first HTTP/2 connection is kept while the others are closed, as OkHttp
+/// (<c>ExchangeFinder.findConnection</c>) and Go (<c>addConnIfNeeded</c>) do.</param>
 public sealed record Http2Profile(
     IReadOnlyList<Http2PrefaceFrame> Preface,
     IReadOnlyList<PseudoHeader> PseudoHeaderOrder,
@@ -14,7 +17,8 @@ public sealed record Http2Profile(
     IReadOnlyDictionary<RequestKind, Http2HeadersPriority>? HeadersPriorityOverrides = null,
     uint FirstStreamId = 1,
     HpackProfile? Hpack = null,
-    Http2FlowControl? FlowControl = null)
+    Http2FlowControl? FlowControl = null,
+    bool ParallelConnects = false)
 {
     /// <summary>The connection receive window the preface sets up: the initial 65,535 bytes plus its connection WINDOW_UPDATEs.</summary>
     public long ConnectionWindow => 65535 + Preface.OfType<Http2WindowUpdateFrame>().Sum(static frame => (long)frame.Increment);
