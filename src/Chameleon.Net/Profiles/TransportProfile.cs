@@ -1,6 +1,7 @@
 namespace Chameleon.Net.Profiles;
 
-/// <summary>JA4T inputs. Best effort: managed sockets can only honour <paramref name="Ttl"/>; the rest needs a platform-specific applicator.</summary>
+/// <summary>JA4T inputs. Best effort: managed sockets can only honour <paramref name="Ttl"/>
+/// (see <see cref="Transport.TtlFingerprintApplicator"/>); the rest needs a platform-specific applicator.</summary>
 public sealed record TransportProfile(
     int? InitialWindowSize,
     byte? Ttl,

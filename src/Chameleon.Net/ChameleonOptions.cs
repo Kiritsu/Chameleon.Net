@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using Chameleon.Net.Tls;
 using Chameleon.Net.Transport;
 using Microsoft.Extensions.Logging;
@@ -36,7 +37,36 @@ public sealed class ChameleonOptions
     /// <summary>Defaults to <see cref="SystemCertificateValidator"/>.</summary>
     public IServerCertificateValidator? CertificateValidator { get; set; }
 
-    /// <summary>Not supported yet; setting it throws.</summary>
+    /// <summary>Certificates for servers that ask for one (mutual TLS), with an RSA or ECDSA private key. The first one meant for client
+    /// authentication that fits the server's signature algorithms and acceptable issuers is sent; if none does, the handshake goes on without
+    /// one and the server decides. Entries without a private key are taken as intermediate certificates, sent along where they belong.
+    /// Null or empty (the default) sends none.
+    /// <para>Any target that asks gets the certificate, redirects included: use <see cref="ClientCertificateSelector"/> to limit it to some
+    /// hosts. It is never offered to an <c>https</c> <see cref="Proxy"/>, unlike SocketsHttpHandler: it would tell the proxy who is
+    /// behind the connection. TLS 1.2 sends it unencrypted.</para>
+    /// <para>The key is used through .NET and never exported, so it can live in the Windows certificate store or an HSM. Keep the
+    /// certificates undisposed for as long as the handler or connector is in use. TLS sessions are only resumed with the same certificates.
+    /// The ClientHello doesn't change.</para></summary>
+    public X509Certificate2Collection? ClientCertificates { get; set; }
+
+    /// <summary>Picks the client certificate itself each time a target asks for one, instead of the automatic choice from
+    /// <see cref="ClientCertificates"/> (which then only provides the intermediate certificates). Returning null sends none; a certificate that
+    /// can't sign what the server accepts fails the handshake.
+    /// <para>Called once per connection, not per request, during the handshake and possibly from several connections at a time. Sessions for
+    /// which a certificate was asked are not resumed, so that every new connection asks again.</para></summary>
+    public ClientCertificateSelector? ClientCertificateSelector { get; set; }
+
+    /// <summary>Looks up host names, for example over DNS over HTTPS; the OS when null. Used for whatever this client connects to itself: the
+    /// target, or the proxy when there is one, and the target as well behind a plain <c>socks4</c> proxy. Other proxies resolve the target.</summary>
+    public IDnsResolver? DnsResolver { get; set; }
+
+    /// <summary>Local address to connect from, to targets and proxies alike, on a machine with several; the OS picks one when null.
+    /// Limits connections to its own address family.</summary>
+    public IPAddress? LocalAddress { get; set; }
+
+    /// <summary>Shapes each socket after <see cref="Profiles.ClientProfile.Transport"/> before it connects; not called for profiles without one.
+    /// <see cref="TtlFingerprintApplicator"/> does what managed sockets can. Behind a proxy only the proxy sees the result: the target sees
+    /// the proxy's own TCP stack.</summary>
     public ITcpFingerprintApplicator? TcpFingerprintApplicator { get; set; }
 
     public ILoggerFactory? LoggerFactory { get; set; }
@@ -48,4 +78,13 @@ public sealed class ChameleonOptions
     /// <summary>Null (the default): each handler or connector keeps its own tickets. Give the handler and the WebSocket connector the same
     /// instance to have them resume each other's sessions, like one OkHttpClient used for both.</summary>
     public TlsSessionCache? TlsSessionCache { get; set; }
+
+    /// <summary>Turns on real Encrypted ClientHello (RFC 9849) for profiles that send an ECH extension, as Chrome and Firefox do: the host name is
+    /// encrypted with the key this returns for the host, e.g. <see cref="DnsOverHttpsEchConfigProvider"/> from its HTTPS DNS record. Null (the
+    /// default) sends GREASE ECH and looks nothing up.
+    /// <para>Hosts without a configuration are reached as before, host name in clear; if the lookup itself fails, so does the connection. A server
+    /// may replace the key or turn ECH off, but only once <see cref="CertificateValidator"/> accepted its certificate for the configuration's
+    /// public name: a validator that accepts anything lets anyone on the path turn it off. Proxied connections are looked up too, without going
+    /// through <see cref="Proxy"/>.</para></summary>
+    public IEchConfigProvider? EchConfigProvider { get; set; }
 }
