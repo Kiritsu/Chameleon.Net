@@ -2,12 +2,14 @@ namespace Chameleon.Net.Profiles;
 
 public static partial class BuiltInProfiles
 {
-    /// <summary>Safari 27.2 on GitHub Actions macos26 (image 20261102.0473.1).
-    /// <para>Captured 2026-11-09 by the Chameleon.Net Inspector's automated capture (eng/profile-capture), then reviewed.</para>
+    /// <summary>Safari 27.2 on GitHub Actions macos26 (image 20261215.0569.1).
+    /// <para>Captured 2026-12-29 by the Chameleon.Net Inspector's automated capture (eng/profile-capture), then reviewed.</para>
     /// <para>Expected JA4 <c>t13d2013h2_a09f3c656075_7f0f34a4126d</c>, JA3 <c>ecdf4f49dd59effc439639da29186671</c>; Akamai <c>2:0;3:100;4:2097152;9:1|10420225|0|m,s,a,p</c>.</para>
     /// <para>From the capture:</para>
     /// <list type="bullet">
-    /// <item>Seen: 4 TLS connection(s); Navigate over HTTP/2 (1), Fetch over HTTP/2 (2), WebSocket over HTTP/1.1 (3), Navigate over HTTP/1.1 (1), Fetch over HTTP/1.1 (1).</item>
+    /// <item>Seen: 4 TLS connection(s); Navigate over HTTP/2 (1), Fetch over HTTP/2 (5), WebSocket over HTTP/1.1 (3), Navigate over HTTP/1.1 (1), Fetch over HTTP/1.1 (1).</item>
+    /// <item>Connection WINDOW_UPDATEs of 5348832, 5259246, 5259237 follow no known rule, or none was for crossing its threshold (OkHttp's kept).</item>
+    /// <item>HTTP/1.1 requests have a header profile of their own: accept-encoding is 'gzip, deflate' there and 'gzip, deflate, br, zstd' over HTTP/2.</item>
     /// </list>
     /// </summary>
     public static ClientProfile Safari27MacOS { get; } = new(
@@ -50,15 +52,15 @@ public static partial class BuiltInProfiles
         Headers: new HeaderProfile(
             HeaderOrder:
             [
-                "Host", "Sec-Fetch-Dest", "User-Agent", "Accept", "Content-Type", "Origin", "Referer", "Sec-Fetch-Site", "Sec-Fetch-Mode",
-                "Content-Length", "Accept-Language", "Priority", "Accept-Encoding", "Cookie", "Connection",
+                "Sec-Fetch-Dest", "User-Agent", "Accept", "Content-Type", "Origin", "Referer", "Sec-Fetch-Site", "Sec-Fetch-Mode",
+                "Content-Length", "Accept-Language", "Priority", "Accept-Encoding", "Cookie",
             ],
             Overrides: new Dictionary<RequestKind, IReadOnlyList<string>>
             {
                 [RequestKind.Navigate] =
                 [
-                    "Host", "Sec-Fetch-Dest", "User-Agent", "Upgrade-Insecure-Requests", "Accept", "Sec-Fetch-Site", "Sec-Fetch-Mode",
-                    "Accept-Language", "Priority", "Accept-Encoding", "Cookie", "Connection",
+                    "Sec-Fetch-Dest", "User-Agent", "Accept", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Accept-Language", "Priority",
+                    "Accept-Encoding",
                 ],
             },
             Http1Casing: HeaderCasing.AsSpecified,
@@ -72,7 +74,6 @@ public static partial class BuiltInProfiles
                 ["Accept-Language"] = "en-US,en;q=0.9",
                 ["Priority"] = "u=3, i",
                 ["Accept-Encoding"] = "gzip, deflate, br, zstd",
-                ["Connection"] = "keep-alive",
             },
             OrderMode: HeaderOrderMode.ProfileOrder,
             DefaultHeaderOverrides: new Dictionary<RequestKind, IReadOnlyDictionary<string, string>>
@@ -87,24 +88,67 @@ public static partial class BuiltInProfiles
                     ["Accept-Language"] = "en-US,en;q=0.9",
                     ["Priority"] = "u=0, i",
                     ["Accept-Encoding"] = "gzip, deflate, br, zstd",
-                    ["Upgrade-Insecure-Requests"] = "1",
-                    ["Connection"] = "keep-alive",
-                },
-                [RequestKind.WebSocket] = new Dictionary<string, string>
-                {
-                    ["Pragma"] = "no-cache",
-                    ["Sec-Fetch-Site"] = "same-origin",
-                    ["Sec-Fetch-Mode"] = "websocket",
-                    ["User-Agent"] = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15",
-                    ["Cache-Control"] = "no-cache",
-                    ["Sec-Fetch-Dest"] = "websocket",
-                    ["Accept"] = "*/*",
-                    ["Accept-Language"] = "en-US,en;q=0.9",
-                    ["Priority"] = "u=3, i",
-                    ["Accept-Encoding"] = "gzip, deflate, br, zstd",
                 },
             },
-            Http2OnlyHeaders: null),
+            Http2OnlyHeaders: null,
+            Http1: new HeaderProfile(
+                HeaderOrder:
+                [
+                    "Host", "Sec-Fetch-Dest", "User-Agent", "Accept", "Referer", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Accept-Language",
+                    "Priority", "Accept-Encoding", "Cookie", "Connection",
+                ],
+                Overrides: new Dictionary<RequestKind, IReadOnlyList<string>>
+                {
+                    [RequestKind.Navigate] =
+                    [
+                        "Host", "Sec-Fetch-Dest", "User-Agent", "Upgrade-Insecure-Requests", "Accept", "Sec-Fetch-Site", "Sec-Fetch-Mode",
+                        "Accept-Language", "Priority", "Accept-Encoding", "Cookie", "Connection",
+                    ],
+                },
+                Http1Casing: HeaderCasing.AsSpecified,
+                DefaultHeaders: new Dictionary<string, string>
+                {
+                    ["Sec-Fetch-Dest"] = "empty",
+                    ["User-Agent"] = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15",
+                    ["Accept"] = "*/*",
+                    ["Sec-Fetch-Site"] = "same-origin",
+                    ["Sec-Fetch-Mode"] = "cors",
+                    ["Accept-Language"] = "en-US,en;q=0.9",
+                    ["Priority"] = "u=3, i",
+                    ["Accept-Encoding"] = "gzip, deflate",
+                    ["Connection"] = "keep-alive",
+                },
+                OrderMode: HeaderOrderMode.ProfileOrder,
+                DefaultHeaderOverrides: new Dictionary<RequestKind, IReadOnlyDictionary<string, string>>
+                {
+                    [RequestKind.WebSocket] = new Dictionary<string, string>
+                    {
+                        ["Pragma"] = "no-cache",
+                        ["Sec-Fetch-Site"] = "same-origin",
+                        ["Sec-Fetch-Mode"] = "websocket",
+                        ["User-Agent"] = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15",
+                        ["Cache-Control"] = "no-cache",
+                        ["Sec-Fetch-Dest"] = "websocket",
+                        ["Accept"] = "*/*",
+                        ["Accept-Language"] = "en-US,en;q=0.9",
+                        ["Priority"] = "u=3, i",
+                        ["Accept-Encoding"] = "gzip, deflate, br, zstd",
+                    },
+                    [RequestKind.Navigate] = new Dictionary<string, string>
+                    {
+                        ["Sec-Fetch-Dest"] = "document",
+                        ["User-Agent"] = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15",
+                        ["Upgrade-Insecure-Requests"] = "1",
+                        ["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        ["Sec-Fetch-Site"] = "cross-site",
+                        ["Sec-Fetch-Mode"] = "navigate",
+                        ["Accept-Language"] = "en-US,en;q=0.9",
+                        ["Priority"] = "u=0, i",
+                        ["Accept-Encoding"] = "gzip, deflate",
+                        ["Connection"] = "keep-alive",
+                    },
+                },
+                Http2OnlyHeaders: null)),
         WebSocket: new WebSocketProfile(
             HandshakeHeaderOrder:
             [
