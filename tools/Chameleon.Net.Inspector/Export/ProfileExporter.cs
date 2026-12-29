@@ -329,8 +329,8 @@ internal static class ProfileExporter
             .Where(static h => !NotDefaults.Contains(h.Name) && !IsContextual(h.Name) && !IsCallerHeader(h.Name));
         foreach (var header in headers.GroupBy(static h => h.Name))
         {
-            var http1Values = header.Where(static h => !h.Http2).Select(static h => h.Value).ToHashSet();
-            var http2Values = header.Where(static h => h.Http2).Select(static h => h.Value).ToHashSet();
+            var http1Values = header.Where(static h => !h.Http2).Select(static h => WithoutWeights(h.Name, h.Value)).ToHashSet();
+            var http2Values = header.Where(static h => h.Http2).Select(static h => WithoutWeights(h.Name, h.Value)).ToHashSet();
             if (http1Values.Count > 0 && http2Values.Count > 0 && !http1Values.Overlaps(http2Values))
             {
                 return $"{header.Key} is '{http1Values.First()}' there and '{http2Values.First()}' over HTTP/2";
@@ -360,6 +360,10 @@ internal static class ProfileExporter
         return null;
 
         static int IndexOf(List<string> order, string name) => order.FindIndex(n => n.Equals(name, StringComparison.OrdinalIgnoreCase));
+
+        // Brave picks the weight in its Accept-Language at random, so it can change between any two connections.
+        static string WithoutWeights(string name, string value) =>
+            name == "accept-language" ? string.Join(',', value.Split(',').Select(static language => language.Split(';')[0].Trim())) : value;
     }
 
     /// <summary>A request's header names in order, with <see cref="HeaderProfile.CallerHeaders"/> where the capture's own headers are.</summary>

@@ -191,6 +191,31 @@ public sealed class ProfileExportTests
         Assert.Contains("The client doesn't keep the order of the headers its caller adds", source, StringComparison.Ordinal);
     }
 
+    /// <summary>Brave picks its Accept-Language weight at random: another one over HTTP/1.1 doesn't make it a header profile of its own.</summary>
+    [Fact]
+    public async Task ARandomAcceptLanguageWeightIsNotAProtocolDifference()
+    {
+        await using var server = await StartAsync();
+        using var http2 = Client(WithLanguage("en-US,en;q=0.9"), new CookieContainer());
+        using var http1 = Client(WithLanguage("en-US,en;q=0.5"), new CookieContainer());
+
+        await SendAsync(http2, HttpMethod.Get, $"https://localhost:{server.Port}/", RequestKind.Fetch);
+        await SendAsync(http1, HttpMethod.Get, $"http://localhost:{server.Port}/", RequestKind.Fetch);
+        var exported = Compile(await SendAsync(http2, HttpMethod.Get, $"https://localhost:{server.Port}/profile/all", RequestKind.Fetch));
+
+        Assert.Null(exported.Headers.Http1);
+        Assert.Equal("en-US,en;q=0.9", exported.Headers.DefaultHeaders["Accept-Language"]);
+
+        static ClientProfile WithLanguage(string value)
+        {
+            var brave = BuiltInProfiles.Brave159Windows;
+            return brave with
+            {
+                Headers = brave.Headers with { DefaultHeaders = new Dictionary<string, string>(brave.Headers.DefaultHeaders) { ["Accept-Language"] = value }, DefaultHeaderOverrides = null },
+            };
+        }
+    }
+
     /// <summary>Edge adopts the user's languages a few seconds after it starts, whatever the protocol.</summary>
     [Fact]
     public async Task ASettingThatChangesDuringTheCaptureIsNotAProtocolDifference()

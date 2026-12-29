@@ -1,7 +1,8 @@
 #Requires -Version 7.4
 <#
 .SYNOPSIS
-    Adds every new client version that Capture.ps1 (browsers) and CaptureTool.ps1 (tools) exported to one rolling pull request.
+    Adds every new client version that Capture.ps1 (browsers) and CaptureTool.ps1 (tools) exported, and every built-in profile
+    whose capture changed, to one rolling pull request.
 
 .DESCRIPTION
     All proposals go to a single branch, -Branch (profiles/pending), and a single pull request. While that pull request is
@@ -10,12 +11,14 @@
     pull requests never conflict with each other.
 
     For each <Profile>.json under -ArtifactsDirectory (written next to <Profile>.cs and Latest/<Alias>.cs by the inspector):
-    - skips it when src/Chameleon.Net/Profiles/BuiltIn/<Profile>.cs already exists, on the base branch or in the pull request;
-    - otherwise adds the profile, points its "latest" alias at it, updates docs/profiles.md, builds and runs the offline tests
-      (which put every built-in profile through the inspector) and commits it. A profile that fails the build or tests is left out, and the run fails
-      once the others are proposed; its capture stays in the workflow artifacts.
-    Then it pushes the branch and opens the pull request, or adds a section per new profile to its description: the
-    fingerprints, the inspector's findings, the capture notes and the changes from the previous version.
+    - when src/Chameleon.Net/Profiles/BuiltIn/<Profile>.cs already exists, on the base branch or in the pull request, updates it
+      if the capture differs by more than what varies from one capture to the next (see Merge-Capture), and skips it otherwise;
+    - when it doesn't, adds the profile and points its "latest" alias at it;
+    - updates docs/profiles.md, builds and runs the offline tests (which put every built-in profile through the inspector) and
+      commits it. A profile that fails the build or tests is left out, and the run fails once the others are proposed; its
+      capture stays in the workflow artifacts.
+    Then it pushes the branch and opens the pull request, or adds a section per profile to its description: the fingerprints,
+    the inspector's findings, the capture notes and the changes from the previous version, or from the profile it updates.
 
     Needs git, and gh authenticated through GH_TOKEN with contents and pull request write access.
 
@@ -46,7 +49,7 @@ Set-Location $repository
 $builtIn = 'src/Chameleon.Net/Profiles/BuiltIn'
 $list = 'docs/profiles.md'
 $bot = @('-c', 'user.name=github-actions[bot]', '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com')
-$title = 'Add new built-in profiles'
+$title = 'Add or update built-in profiles'
 # GitHub refuses descriptions over 65536 characters; past this, new sections leave their diff to the Files changed tab.
 $maxBody = 60000
 
@@ -67,36 +70,109 @@ function Get-AliasTarget([string] $Path) {
     return $match.Success ? $match.Groups[1].Value : $null
 }
 
-# The previous version's file against the new one, with the property renamed so that only real changes show.
-function Get-ProfileDiff([string] $Previous, [string] $Property, [string] $NewFile) {
-    $previousFile = Join-Path $builtIn "$Previous.cs"
-    if (-not $Previous -or -not (Test-Path $previousFile)) {
+# A profile's code without its comments: they hold the capture's date, build and notes, which change every time.
+function Get-ProfileCode([string] $Source) {
+    return (($Source -split '\r?\n') -notmatch '^\s*///') -join "`n"
+}
+
+# A capture of a version that is already built in, with what varies from one capture to the next taken from the existing profile.
+# What still differs is a real change: in the client, or in what the inspector can tell.
+function Merge-Capture([string] $Existing, [string] $Captured, $Metadata) {
+    $newLine = $Existing.Contains("`r`n") ? "`r`n" : "`n"
+    $Existing = $Existing.Replace("`r`n", "`n")
+    $Captured = $Captured.Replace("`r`n", "`n")
+
+    # GREASE ECH: the client picks an AEAD and a length per connection, so a capture sees some of them. Keep every one seen so far.
+    # Without lists, the capture only saw values that BoringSSL's defaults cover too.
+    $ech = [regex] 'EncryptedClientHelloGreaseExtension\((?:AeadIds: \[([^\]]*)\], PayloadLengths: \[([^\]]*)\])?\)'
+    $known = $ech.Match($Existing)
+    $seen = $ech.Match($Captured)
+    if ($known.Groups[1].Success -and $seen.Success) {
+        $aeads, $lengths = foreach ($group in 1, 2) {
+            (($known.Groups[$group].Value, $seen.Groups[$group].Value) -split ', ' -ne '' | Sort-Object { [int] $_ } -Unique) -join ', '
+        }
+
+        $merged = "EncryptedClientHelloGreaseExtension(AeadIds: [$aeads], PayloadLengths: [$lengths])"
+        $Captured = $Captured.Remove($seen.Index, $seen.Length).Insert($seen.Index, $merged)
+    }
+
+    # Extensions shuffled per connection: the existing order, unless there is a new one, whose place only the capture tells.
+    $shuffled = [regex] '(?s)(?<=\bExtensions:\n +\[\n).*?(?=\n +\],\n +Shuffle: ExtensionShufflePolicy\.Chrome\b)'
+    $known = $shuffled.Match($Existing)
+    $seen = $shuffled.Match($Captured)
+    if ($known.Success -and $seen.Success) {
+        $type = [regex] '\w+\(\d*' # A RawExtension's type is its first argument.
+        $left = [Collections.Generic.List[string]] ($seen.Value -split "`n")
+        $ordered = foreach ($line in $known.Value -split "`n") {
+            $same = $left | Where-Object { $type.Match($_).Value -ceq $type.Match($line).Value } | Select-Object -First 1
+            if ($same) {
+                $same
+                $left.Remove($same) | Out-Null
+            }
+        }
+
+        if ($left.Count -eq 0) {
+            $Captured = $Captured.Remove($seen.Index, $seen.Length).Insert($seen.Index, $ordered -join "`n")
+        }
+    }
+
+    # Brave picks the weight in its Accept-Language at random, several times in one capture.
+    if ($Metadata.property -like 'Brave*') {
+        $weight = [regex] '(?<=\["Accept-Language"\] = "[^"]*;q=)[\d.]+'
+        $known = $weight.Matches($Existing)
+        $seen = $weight.Matches($Captured)
+        for ($i = $seen.Count - 1; $i -ge 0 -and $known.Count -gt 0; $i--) {
+            $value = $known[$known.Count -eq $seen.Count ? $i : 0].Value
+            $Captured = $Captured.Remove($seen[$i].Index, $seen[$i].Length).Insert($seen[$i].Index, $value)
+        }
+    }
+
+    # Go sends its caller's headers in a random order over HTTP/2. The inspector notes such clients (ProfileExporter.ExportHeaders).
+    if ($Metadata.notes -like "The client doesn't keep the order of the headers its caller adds*") {
+        $order = [regex] '(?<=\bHeaderOrder:\s*\[)[^\]]*(?=\])'
+        $known = $order.Matches($Existing)
+        $seen = $order.Matches($Captured)
+        for ($i = $seen.Count - 1; $i -ge 0 -and $known.Count -eq $seen.Count; $i--) {
+            $names = $known[$i].Value, $seen[$i].Value | ForEach-Object { ([regex]::Matches($_, '"[^"]*"').Value | Sort-Object) -join ' ' }
+            if ($names[0] -ceq $names[1]) {
+                $Captured = $Captured.Remove($seen[$i].Index, $seen[$i].Length).Insert($seen[$i].Index, $known[$i].Value)
+            }
+        }
+    }
+
+    return $Captured.Replace("`n", $newLine)
+}
+
+# A profile's source before, under the name of the profile it was, and after.
+function Get-ProfileDiff([string] $Name, [string] $Before, [string] $NewFile) {
+    if (-not $Before) {
         return $null
     }
 
-    $renamed = Join-Path ([IO.Path]::GetTempPath()) "$Previous.cs"
-    (Get-Content $previousFile -Raw).Replace($Previous, $Property) | Set-Content $renamed -NoNewline
-    $diff = (& git diff --no-index --no-color --unified=2 -- $renamed $NewFile) -join "`n"
-    Remove-Item $renamed
+    $previousFile = Join-Path ([IO.Path]::GetTempPath()) "$Name.cs"
+    Set-Content $previousFile $Before -NoNewline
+    $diff = (& git diff --no-index --no-color --ignore-cr-at-eol --unified=2 -- $previousFile $NewFile) -join "`n"
+    Remove-Item $previousFile
     return $diff.Length -gt 20000 ? $diff.Substring(0, 20000) + "`n… (truncated)" : $diff
 }
 
 function New-PullRequestHeader {
     $lines = [Collections.Generic.List[string]]::new()
-    $lines.Add('Automated captures of new browser and tool versions with the Chameleon.Net Inspector. Each run of the Profiles workflow adds')
-    $lines.Add('its new versions to this pull request, one section and one commit per profile, so there is a single pull request to')
-    $lines.Add('review and merge however many runs it stays open. Every profile here passed the build and offline tests when it was')
-    $lines.Add('added.')
+    $lines.Add('Automated captures of browsers and tools with the Chameleon.Net Inspector: new versions, and built-in profiles whose capture')
+    $lines.Add('changed. Each run of the Profiles workflow adds its own to this pull request, one section and one commit per profile, so')
+    $lines.Add('there is a single pull request to review and merge however many runs it stays open. Every profile here passed the build')
+    $lines.Add('and offline tests when it was added.')
     $lines.Add('')
     $lines.Add('### Review')
     $lines.Add('- [ ] The User-Agents and client hints are the real clients'', with no automation or headless tells.')
     $lines.Add('- [ ] TLS and HTTP/2 changes from the previous versions are expected (check against tls.peet.ws from a real install if in doubt).')
     $lines.Add('- [ ] Nothing important is missing from the capture notes.')
+    $lines.Add('- [ ] An updated profile loses nothing that was right: a capture may see less than the one before.')
     $lines.Add('- [ ] Optional: golden tests with the expected JA4 and Akamai, and the README''s profile list.')
     return $lines -join "`n"
 }
 
-function New-ProfileSection($Metadata, [string] $Previous, [string] $Diff) {
+function New-ProfileSection($Metadata, [string] $Previous, [string] $Diff, [bool] $Updated) {
     $run = $env:GITHUB_RUN_ID ? "[workflow run]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID)" : 'a local run'
     $ja3 = $Metadata.extensionShuffle ? 'changes per connection (extension shuffle)' : "``$($Metadata.ja3Hash)``"
     # Some tools send no User-Agent, or only speak HTTP/1.1.
@@ -107,14 +183,17 @@ function New-ProfileSection($Metadata, [string] $Previous, [string] $Diff) {
     $lines.Add('')
     $lines.Add('')
     $lines.Add('---')
-    $lines.Add("## $($Metadata.property)")
+    $lines.Add("## $($Metadata.property)$($Updated ? ' (updated)' : '')")
     $lines.Add('')
     $lines.Add("**$($Metadata.label)**, from $run.")
     $lines.Add('')
     $lines.Add('| | |')
     $lines.Add('|---|---|')
     $lines.Add("| Profile | ``BuiltInProfiles.$($Metadata.property)`` (``$($Metadata.name)``) |")
-    $lines.Add("| Alias | ``BuiltInProfiles.$($Metadata.alias)`` → ``$($Metadata.property)``$($Previous ? " (was ``$Previous``)" : ' (new)') |")
+    if (-not $Updated) {
+        $lines.Add("| Alias | ``BuiltInProfiles.$($Metadata.alias)`` → ``$($Metadata.property)``$($Previous ? " (was ``$Previous``)" : ' (new)') |")
+    }
+
     $lines.Add("| User-Agent | $userAgent |")
     $lines.Add("| JA4 | ``$($Metadata.ja4)`` |")
     $lines.Add("| JA3 | $ja3 |")
@@ -132,18 +211,19 @@ function New-ProfileSection($Metadata, [string] $Previous, [string] $Diff) {
     $Metadata.notes | ForEach-Object { $lines.Add("- $_") }
 
     $short = $lines -join "`n"
+    $from = $Updated ? 'the existing profile' : ('`' + $Previous + '`')
     if (-not $Diff) {
         return @{ Full = $short; Short = $short }
     }
 
     $lines.Add('')
-    $lines.Add("<details><summary>Changes from <code>$Previous</code></summary>")
+    $lines.Add("<details><summary>Changes from $($Updated ? 'the existing profile' : "<code>$Previous</code>")</summary>")
     $lines.Add('')
     $lines.Add('```diff')
     $lines.Add($Diff)
     $lines.Add('```')
     $lines.Add('</details>')
-    return @{ Full = $lines -join "`n"; Short = $short + "`n`nChanges from ``$Previous``: too long for this description, see Files changed." }
+    return @{ Full = $lines -join "`n"; Short = $short + "`n`nChanges from ${from}: too long for this description, see Files changed." }
 }
 
 $exports = @(Get-ChildItem $ArtifactsDirectory -Recurse -File | Where-Object Extension -eq '.json' | Sort-Object Name)
@@ -186,18 +266,32 @@ foreach ($file in $exports) {
     $target = "$builtIn/$property.cs"
     $aliasTarget = "$builtIn/Latest/$($metadata.alias).cs"
 
-    if (Test-Path $target) {
-        Write-Host "$property is already built in or proposed."
-        continue
+    $source = Get-Content (Join-Path $file.DirectoryName "$property.cs") -Raw
+    $updated = Test-Path $target
+    if ($updated) {
+        $before = Get-Content $target -Raw
+        $source = Merge-Capture $before $source $metadata
+        if ((Get-ProfileCode $source) -ceq (Get-ProfileCode $before)) {
+            Write-Host "$property is already built in or proposed."
+            continue
+        }
     }
 
-    Write-Host "Proposing $property ($($metadata.label))"
-    $saved = @($target, $aliasTarget, $list) | ForEach-Object { @{ Path = $_; Content = (Test-Path $_) ? (Get-Content $_ -Raw) : $null } }
+    Write-Host "Proposing $($updated ? 'an update of ' : '')$property ($($metadata.label))"
+    # An update leaves the alias alone: a newer version may have it by now.
+    $paths = $updated ? @($target, $list) : @($target, $aliasTarget, $list)
+    $saved = $paths | ForEach-Object { @{ Path = $_; Content = (Test-Path $_) ? (Get-Content $_ -Raw) : $null } }
     $previous = Get-AliasTarget $aliasTarget
-    New-Item -ItemType Directory -Force (Split-Path $aliasTarget) | Out-Null
-    Copy-Item (Join-Path $file.DirectoryName "$property.cs") $target
-    Copy-Item (Join-Path $file.DirectoryName 'Latest' "$($metadata.alias).cs") $aliasTarget
-    $diff = Get-ProfileDiff $previous $property $target
+    if (-not $updated) {
+        New-Item -ItemType Directory -Force (Split-Path $aliasTarget) | Out-Null
+        Copy-Item (Join-Path $file.DirectoryName 'Latest' "$($metadata.alias).cs") $aliasTarget
+        # The previous version's, with the property renamed so that only real changes show.
+        $previousFile = "$builtIn/$previous.cs"
+        $before = ($previous -and (Test-Path $previousFile)) ? (Get-Content $previousFile -Raw).Replace($previous, $property) : $null
+    }
+
+    Set-Content $target $source -NoNewline
+    $diff = Get-ProfileDiff ($updated ? $property : $previous) $before $target
 
     try {
         Invoke-Native dotnet @('build', 'Chameleon.Net.slnx', '-c', 'Release', '-v', 'q', '-nologo')
@@ -213,14 +307,14 @@ foreach ($file in $exports) {
         continue
     }
 
-    $sections.Add((New-ProfileSection $metadata $previous $diff))
+    $sections.Add((New-ProfileSection $metadata $previous $diff $updated))
     if ($DryRun) {
         $replaced.AddRange([hashtable[]] $saved)
         continue
     }
 
-    Invoke-Native git @('add', '--', $target, $aliasTarget, $list)
-    Invoke-Native git ($bot + @('commit', '-q', '-m', "Add the $property built-in profile", '-m', "Captured from $($metadata.label) by eng/profile-capture."))
+    Invoke-Native git (@('add', '--') + $paths)
+    Invoke-Native git ($bot + @('commit', '-q', '-m', "$($updated ? 'Update' : 'Add') the $property built-in profile", '-m', "Captured from $($metadata.label) by eng/profile-capture."))
 }
 
 if ($sections.Count -gt 0) {
@@ -256,7 +350,7 @@ if ($sections.Count -gt 0) {
         Remove-Item $bodyFile
     }
 } else {
-    Write-Host 'No new profile to propose.'
+    Write-Host 'No new or changed profile to propose.'
 }
 
 if (-not $DryRun) {

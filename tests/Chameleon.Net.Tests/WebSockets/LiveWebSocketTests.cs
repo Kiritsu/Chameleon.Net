@@ -8,13 +8,19 @@ namespace Chameleon.Net.Tests.WebSockets;
 /// <summary>Real network. Explicit: run with <c>dotnet test --solution Chameleon.Net.slnx -- --explicit only</c>.</summary>
 public sealed class LiveWebSocketTests
 {
+    // To enable its tests again, remove the Skip from the InlineData that use this.
+    private const string IfElseIsDown = "ws.ifelse.io is down: HTTP 520 from Cloudflare, as of 2026-12-29.";
+
     /// <summary>echo.websocket.org runs on Fly; ws.ifelse.io is behind Cloudflare, the main target.</summary>
     [Theory(Explicit = true)]
     [InlineData("wss://echo.websocket.org/", "okhttp")]
-    [InlineData("wss://ws.ifelse.io/", "okhttp")]
-    [InlineData("wss://ws.ifelse.io/", "chromium")]
-    [InlineData("wss://ws.ifelse.io/", "firefox")]
-    [InlineData("wss://ws.ifelse.io/", "edge")]
+    [InlineData("wss://echo.websocket.org/", "chromium")]
+    [InlineData("wss://echo.websocket.org/", "firefox")]
+    [InlineData("wss://echo.websocket.org/", "edge")]
+    [InlineData("wss://ws.ifelse.io/", "okhttp", Skip = IfElseIsDown)]
+    [InlineData("wss://ws.ifelse.io/", "chromium", Skip = IfElseIsDown)]
+    [InlineData("wss://ws.ifelse.io/", "firefox", Skip = IfElseIsDown)]
+    [InlineData("wss://ws.ifelse.io/", "edge", Skip = IfElseIsDown)]
     public async Task EchoesOverProfiledTls(string url, string profileName)
     {
         var cancellationToken = TestContext.Current.CancellationToken;

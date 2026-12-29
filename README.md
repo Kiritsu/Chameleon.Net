@@ -283,10 +283,12 @@ The `Profiles` workflow (`.github/workflows/profiles.yml`) runs every Monday:
 3. Every version that isn't built in yet goes into one rolling pull request, on the `profiles/pending` branch
    (`eng/profile-capture/Propose.ps1`). Each profile is one commit that adds it, points its "latest" alias at it and
    updates [docs/profiles.md](docs/profiles.md), after the offline tests have put it through the inspector end to end; a
-   profile that fails them is left out and fails the run. While the pull request is open, later runs add to it, so
-   profile pull requests never conflict.
+   profile that fails them is left out and fails the run. A version that is already built in is updated when its capture
+   differs by more than what varies by chance, such as the order of shuffled TLS extensions. While the pull request is
+   open, later runs add to it, so profile pull requests never conflict.
 4. The pull request description has a section per profile: the fingerprints, the inspector's findings, what the
-   capture couldn't observe, and the changes from the previous version. Nothing is merged without a review.
+   capture couldn't observe, and the changes from the previous version, or from the profile it updates. Nothing is
+   merged without a review.
 
 It can also be started by hand from the Actions tab, for a subset of captures (`only: chrome:windows,curl:linux`).
 
