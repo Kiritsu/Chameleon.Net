@@ -1,13 +1,20 @@
 using System.Net;
 using System.Security.Authentication;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
 namespace Chameleon.Net.Tls;
 
-/// <summary>Chain building through the OS trust store plus subjectAltName host matching, as SslStream would do.</summary>
+/// <summary>Chain building through the OS trust store, for server authentication, plus subjectAltName host matching, as SslStream would do.
+/// Stricter in one point: the subject's common name is never used as a host name, as in browsers.</summary>
 public sealed class SystemCertificateValidator : IServerCertificateValidator
 {
+    private const string ServerAuthenticationOid = "1.3.6.1.5.5.7.3.1";
+
     public X509RevocationMode RevocationMode { get; init; } = X509RevocationMode.NoCheck;
+
+    /// <summary>For tests: trust these roots instead of the OS store.</summary>
+    internal X509Certificate2Collection? TrustedRoots { get; init; }
 
     public void Validate(X509Certificate2Collection chain, string targetHost)
     {
@@ -22,6 +29,15 @@ public sealed class SystemCertificateValidator : IServerCertificateValidator
         var leaf = chain[0];
         using var builder = new X509Chain();
         builder.ChainPolicy.RevocationMode = RevocationMode;
+        // Without it, a trusted certificate issued for another purpose (client authentication, e-mail...) would do for a server.
+        // Certificates that don't restrict their usage still pass.
+        builder.ChainPolicy.ApplicationPolicy.Add(new Oid(ServerAuthenticationOid));
+        if (TrustedRoots is not null)
+        {
+            builder.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+            builder.ChainPolicy.CustomTrustStore.AddRange(TrustedRoots);
+        }
+
         for (var i = 1; i < chain.Count; i++)
         {
             builder.ChainPolicy.ExtraStore.Add(chain[i]);
@@ -61,6 +77,12 @@ public sealed class SystemCertificateValidator : IServerCertificateValidator
         if (!pattern.StartsWith("*.", StringComparison.Ordinal))
         {
             return string.Equals(pattern, host, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // A wildcard over a whole top-level domain (*.com) matches nothing, in SChannel and OpenSSL alike.
+        if (!pattern.AsSpan(2).Contains('.'))
+        {
+            return false;
         }
 
         var firstLabelEnd = host.IndexOf('.', StringComparison.Ordinal);

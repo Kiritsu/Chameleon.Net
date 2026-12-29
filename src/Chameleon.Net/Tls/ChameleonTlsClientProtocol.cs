@@ -10,11 +10,15 @@ namespace Chameleon.Net.Tls;
 /// <summary>Lets BouncyCastle assemble the ClientHello and own the handshake state, but writes the message bytes itself so extension order survives.</summary>
 internal sealed class ChameleonTlsClientProtocol : TlsClientProtocol
 {
+    /// <summary>RFC 9849 §11.2; BouncyCastle doesn't know it.</summary>
+    private const short EchRequired = 121;
+
     private readonly TlsProfile _profile;
     private readonly IClientHelloEncoder _encoder;
     private readonly SessionTicket? _resumption;
     private readonly Action<SessionTicket>? _onTicket;
     private bool _initialHelloSent;
+    private bool _clientEncryptedExtensionsSent;
     private TlsSecret? _resumptionMasterSecret;
 
     public ChameleonTlsClientProtocol(Stream stream, TlsProfile profile, IClientHelloEncoder encoder)
@@ -42,6 +46,9 @@ internal sealed class ChameleonTlsClientProtocol : TlsClientProtocol
         _onTicket = onTicket;
     }
 
+    /// <summary>Real ECH: set together with <see cref="ProfileTlsClient.Ech"/>, and only with a <see cref="ClientHelloEncoder.ConnectionEncoder"/>.</summary>
+    public EchHandshake? Ech { get; init; }
+
     public string? NegotiatedApplicationProtocol => Context.SecurityParameters.ApplicationProtocol?.GetUtf8Decoding();
 
     /// <summary>Whether the server accepted the offered ticket (no certificate was exchanged).</summary>
@@ -53,7 +60,52 @@ internal sealed class ChameleonTlsClientProtocol : TlsClientProtocol
     protected override ServerHello ReceiveServerHelloMessage(MemoryStream buf)
     {
         ServerHelloReceived = true;
-        return base.ReceiveServerHelloMessage(buf);
+        return Ech is null ? base.ReceiveServerHelloMessage(buf) : ReceiveEchServerHello(buf, Ech);
+    }
+
+    /// <summary>Until now the transcript held ClientHelloOuter. BouncyCastle still buffers it at the first ServerHello or HelloRetryRequest, not
+    /// knowing the hash yet, so if the server went for ClientHelloInner the one can still be replaced by the other.</summary>
+    private ServerHello ReceiveEchServerHello(MemoryStream buf, EchHandshake ech)
+    {
+        var start = buf.Position;
+        var body = new byte[buf.Length - start];
+        buf.ReadExactly(body);
+        buf.Position = start;
+        var serverHello = base.ReceiveServerHelloMessage(buf);
+
+        var first = ech.Status == EchStatus.Offered;
+        ech.ProcessServerHello([(byte)HandshakeType.server_hello, (byte)(body.Length >> 16), (byte)(body.Length >> 8), (byte)body.Length, .. body], serverHello);
+        if (first && ech.Status == EchStatus.Accepted)
+        {
+            HandshakeHash(this).Reset();
+            HandshakeHash(this).Update(ech.Inner, 0, ech.Inner.Length);
+        }
+
+        if (ech.Status == EchStatus.Rejected && serverHello.Extensions?.ContainsKey(ExtensionType.pre_shared_key) == true)
+        {
+            // The outer hello offered no ticket, or a random one.
+            throw new TlsFatalAlert(AlertDescription.illegal_parameter);
+        }
+
+        return serverHello;
+    }
+
+    protected override void Receive13EncryptedExtensions(MemoryStream buf)
+    {
+        base.Receive13EncryptedExtensions(buf);
+        Ech?.ProcessEncryptedExtensions(m_serverExtensions);
+    }
+
+    /// <summary>A handshake for the public name ends here, before any application data: its only use was to authenticate the rejection.</summary>
+    protected override void CompleteHandshake()
+    {
+        if (Ech is { Status: EchStatus.Rejected })
+        {
+            Ech.AuthenticatedRejection();
+            throw new TlsFatalAlert(EchRequired, "The server rejected ECH.");
+        }
+
+        base.CompleteHandshake();
     }
 
     protected override void SendClientHelloMessage()
@@ -74,6 +126,12 @@ internal sealed class ChameleonTlsClientProtocol : TlsClientProtocol
             m_clientHello.Extensions[ExtensionType.pre_shared_key] = Tls13Resumption.PreSharedKeyBody(_resumption!);
         }
 
+        if (Ech is not null)
+        {
+            SendEchClientHello(Ech, afterRetry);
+            return;
+        }
+
         var encoded = _encoder.Encode(m_clientHello, _profile);
         var message = MemoryMarshal.TryGetArray(encoded, out var segment) && segment.Offset == 0 && segment.Count == segment.Array!.Length
             ? segment.Array
@@ -88,6 +146,14 @@ internal sealed class ChameleonTlsClientProtocol : TlsClientProtocol
         SafeWriteRecord(ContentType.handshake, message, 0, message.Length);
     }
 
+    private void SendEchClientHello(EchHandshake ech, bool afterRetry)
+    {
+        var outer = ((ClientHelloEncoder.ConnectionEncoder)_encoder).Encode(m_clientHello, _profile, ech, inner => WriteBinder(inner, afterRetry));
+        var transcript = ech.Status == EchStatus.Accepted ? ech.Inner : outer;
+        HandshakeHash(this).Update(transcript, 0, transcript.Length);
+        SafeWriteRecord(ContentType.handshake, outer, 0, outer.Length);
+    }
+
     // The binder covers the ClientHello up to (not including) the binders list, prefixed after a HelloRetryRequest by the transcript so far.
     private void WriteBinder(byte[] message, bool afterRetry)
     {
@@ -99,6 +165,17 @@ internal sealed class ChameleonTlsClientProtocol : TlsClientProtocol
         transcript.Update(message, 0, truncatedLength);
         var binder = Tls13Resumption.Binder(Context.Crypto, ticket.Psk, ticket.CryptoHashAlgorithm, transcript.CalculateHash());
         binder.CopyTo(message, message.Length - hashLength);
+    }
+
+    /// <summary>ClientEncryptedExtensions goes before the client's Certificate, as BoringSSL sends and expects it.</summary>
+    protected override void Send13CertificateMessage(Certificate certificate)
+    {
+        if (Peer is ProfileTlsClient { ClientCertificates: not null })
+        {
+            SendClientEncryptedExtensions();
+        }
+
+        base.Send13CertificateMessage(certificate);
     }
 
     /// <summary>resumption_master_secret needs the transcript through the client Finished, which only exists right after it is sent.</summary>
@@ -187,8 +264,9 @@ internal sealed class ChameleonTlsClientProtocol : TlsClientProtocol
     private void SendClientEncryptedExtensions()
     {
         var alps = _profile.Extensions.OfType<ApplicationSettingsExtension>().FirstOrDefault();
-        if (alps is not null && m_serverExtensions is not null && m_serverExtensions.ContainsKey(alps.Type))
+        if (!_clientEncryptedExtensionsSent && alps is not null && m_serverExtensions is not null && m_serverExtensions.ContainsKey(alps.Type))
         {
+            _clientEncryptedExtensionsSent = true;
             var message = ApplicationSettings.ClientEncryptedExtensions(alps.Type);
             HandshakeHash(this).Update(message, 0, message.Length);
             SafeWriteRecord(ContentType.handshake, message, 0, message.Length);

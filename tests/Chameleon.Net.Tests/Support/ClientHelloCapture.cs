@@ -12,12 +12,16 @@ internal static class ClientHelloCapture
     public static async Task<byte[]> CaptureAsync(TlsProfile profile, string host, SecureRandom? random = null)
     {
         random ??= new SecureRandom();
-        var transport = new CapturingTransport();
         var factory = new BouncyCastleTlsConnectionFactory(
             new ProfileTlsClientFactory(), new ClientHelloEncoder(random), new SystemCertificateValidator(), random);
+        return await CaptureAsync(factory, profile, host, 443);
+    }
 
+    public static async Task<byte[]> CaptureAsync(BouncyCastleTlsConnectionFactory factory, TlsProfile profile, string host, int port)
+    {
+        var transport = new CapturingTransport();
         await Assert.ThrowsAnyAsync<Exception>(async () =>
-            await factory.ConnectAsync(transport, host, 443, profile, TestContext.Current.CancellationToken));
+            await factory.ConnectAsync(transport, host, port, profile, TestContext.Current.CancellationToken));
 
         Assert.NotEmpty(transport.Written);
         return transport.Written;

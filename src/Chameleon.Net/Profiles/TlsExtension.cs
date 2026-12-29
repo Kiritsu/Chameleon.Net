@@ -39,7 +39,8 @@ public sealed record KeyShareExtension(IReadOnlyList<ushort> Groups) : TlsExtens
 /// <summary>ALPS. Chrome moved from the original codepoint 17513 to 17613 (Chrome 131+).</summary>
 public sealed record ApplicationSettingsExtension(IReadOnlyList<string> Protocols, ushort Codepoint = 17513) : TlsExtension(Codepoint);
 
-/// <summary>GREASE ECH (an outer ECH extension with random contents); real ECH is out of scope.</summary>
+/// <summary>GREASE ECH: an outer ECH extension with random contents. Its place is where real ECH goes when
+/// <see cref="ChameleonOptions.EchConfigProvider"/> has a configuration for the host.</summary>
 /// <param name="AeadIds">HPKE AEADs to pick from per connection. Null: AES-128-GCM only (BoringSSL). Firefox (NSS) picks AES-128-GCM or ChaCha20-Poly1305.</param>
 /// <param name="PayloadLengths">Payload lengths to pick from per connection, AEAD tag included. Null: 144, 176, 208 or 240 (BoringSSL).
 /// Firefox always sends 240.</param>

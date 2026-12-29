@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -23,7 +24,9 @@ internal sealed class KestrelHttp2Server : IAsyncDisposable
     }
 
     /// <param name="certificate">When set, TLS with this certificate (HTTP/1.1 and HTTP/2 via ALPN) instead of cleartext HTTP/2.</param>
-    public static async Task<KestrelHttp2Server> StartAsync(Action<WebApplication> map, int maxStreamsPerConnection = 100, X509Certificate2? certificate = null)
+    /// <param name="configureTls">Further TLS options, e.g. to ask for client certificates.</param>
+    public static async Task<KestrelHttp2Server> StartAsync(Action<WebApplication> map, int maxStreamsPerConnection = 100, X509Certificate2? certificate = null,
+        Action<HttpsConnectionAdapterOptions>? configureTls = null)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -39,7 +42,7 @@ internal sealed class KestrelHttp2Server : IAsyncDisposable
                 else
                 {
                     listen.Protocols = HttpProtocols.Http1AndHttp2;
-                    listen.UseHttps(certificate);
+                    listen.UseHttps(certificate, tls => configureTls?.Invoke(tls));
                 }
             });
         });

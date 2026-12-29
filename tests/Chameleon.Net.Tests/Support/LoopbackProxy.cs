@@ -46,6 +46,12 @@ internal sealed class LoopbackProxy : IAsyncDisposable
     /// <summary>With a certificate: the ALPN protocol agreed on each connection. The proxy prefers h2 if it is offered.</summary>
     public ConcurrentQueue<string> NegotiatedProtocols { get; } = new();
 
+    /// <summary>With a certificate: request one from clients too, without insisting.</summary>
+    public bool AsksForClientCertificate { get; init; }
+
+    /// <summary>With <see cref="AsksForClientCertificate"/>: the subject of each connection's client certificate, or null if it sent none.</summary>
+    public ConcurrentQueue<string?> ClientCertificates { get; } = new();
+
     /// <summary>SOCKS4: the status sent when the user ID is acceptable; anything but 0x5A refuses the request.</summary>
     public byte Socks4Reply { get; init; } = 0x5A;
 
@@ -106,7 +112,14 @@ internal sealed class LoopbackProxy : IAsyncDisposable
                 {
                     ServerCertificate = _certificate,
                     ApplicationProtocols = [SslApplicationProtocol.Http2, SslApplicationProtocol.Http11],
+                    ClientCertificateRequired = AsksForClientCertificate,
+                    RemoteCertificateValidationCallback = static (_, received, _, _) => received is null || received.Subject.Length > 0,
                 });
+                if (AsksForClientCertificate)
+                {
+                    ClientCertificates.Enqueue(tls.RemoteCertificate?.Subject);
+                }
+
                 NegotiatedProtocols.Enqueue(tls.NegotiatedApplicationProtocol.ToString());
             }
 
