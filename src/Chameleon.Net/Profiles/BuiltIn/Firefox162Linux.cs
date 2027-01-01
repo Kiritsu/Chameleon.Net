@@ -2,14 +2,16 @@ namespace Chameleon.Net.Profiles;
 
 public static partial class BuiltInProfiles
 {
-    /// <summary>Mozilla Firefox 162.0 on GitHub Actions ubuntu26 (image 20261129.15.1).
-    /// <para>Captured 2026-12-14 by the Chameleon.Net Inspector's automated capture (eng/profile-capture), then reviewed.</para>
+    /// <summary>Mozilla Firefox 162.0.2 on GitHub Actions ubuntu26 (image 20261214.36.1).
+    /// <para>Captured 2026-12-29 by the Chameleon.Net Inspector's automated capture (eng/profile-capture), then reviewed.</para>
     /// <para>Expected JA4 <c>t13d1517h2_8daaf6152771_3cbfd9057e0d</c>, JA3 <c>9d42e90b0225e779f03141ddcd699df2</c>; Akamai <c>1:65536;2:0;4:131072;5:16384|12517377|0|m,p,a,s</c>.</para>
     /// <para>From the capture:</para>
     /// <list type="bullet">
-    /// <item>Seen: 4 TLS connection(s); Navigate over HTTP/2 (1), Fetch over HTTP/2 (2), WebSocket over HTTP/1.1 (3), Navigate over HTTP/1.1 (1), Fetch over HTTP/1.1 (1).</item>
+    /// <item>Seen: 4 TLS connection(s); Navigate over HTTP/2 (1), Fetch over HTTP/2 (5), WebSocket over HTTP/1.1 (3), Navigate over HTTP/1.1 (1), Fetch over HTTP/1.1 (1).</item>
     /// <item>GREASE ECH: AEADs and payload lengths are the ones seen over 4 connection(s); a client may pick from more.</item>
-    /// <item>The HPACK encoding follows neither OkHttp's nor nghttp2's rules (OkHttp's kept): ':path' was WithoutIndexing literal with name 5 and a Huffman value, OkHttp's rules give WithoutIndexing literal with name 4 and a Huffman value.</item>
+    /// <item>The HPACK encoding follows none of the known rules (OkHttp's kept): ':path' was WithoutIndexing literal with name 5 and a Huffman value, OkHttp's rules give WithoutIndexing literal with name 4 and a Huffman value.</item>
+    /// <item>Each stream opens with a WINDOW_UPDATE of 12451840, before any response data: a profile can't reproduce that.</item>
+    /// <item>Connection WINDOW_UPDATEs of 4206744, 4194304, 4198248 follow no known rule, or none was for crossing its threshold (OkHttp's kept).</item>
     /// </list>
     /// </summary>
     public static ClientProfile Firefox162Linux { get; } = new(
@@ -34,7 +36,7 @@ public static partial class BuiltInProfiles
                 new PskKeyExchangeModesExtension([1]),
                 new RecordSizeLimitExtension(0x4001),
                 new CompressCertificateExtension([1, 2, 3]),
-                new EncryptedClientHelloGreaseExtension(AeadIds: [0x0003], PayloadLengths: [240, 560]),
+                new EncryptedClientHelloGreaseExtension(AeadIds: [0x0001, 0x0003], PayloadLengths: [240, 560]),
             ],
             Shuffle: ExtensionShufflePolicy.None,
             Grease: GreasePlacement.None),
